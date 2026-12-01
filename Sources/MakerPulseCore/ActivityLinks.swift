@@ -15,7 +15,9 @@ public enum ActivityLinks {
         let follower = followers.first { $0.id == id }
         let media = activity.presentation
         guard follower != nil || media?.actorID == nil || media?.actorID == String(id) else { return nil }
-        guard let handle = follower?.handle ?? media?.actorHandle else { return nil }
+        if let follower { return follower.profileHandle.flatMap(makerProfile(handle:)) }
+        // Older rows could copy a display name into the handle field.
+        guard let handle = media?.actorHandle, handle != media?.actorName else { return nil }
         return makerProfile(handle: handle)
     }
 
@@ -30,7 +32,7 @@ public enum ActivityLinks {
         let ids = identifier.dropFirst("followers:".count).split(separator: ",", omittingEmptySubsequences: false)
         if ids.count == 1, let id = ids.first, !id.isEmpty,
            let follower = followers.first(where: { $0.id == id }),
-           let url = makerProfile(handle: follower.handle) { return .profile(url) }
+           let handle = follower.profileHandle, let url = makerProfile(handle: handle) { return .profile(url) }
         return .followers
     }
 

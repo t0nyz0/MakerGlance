@@ -27,15 +27,27 @@ public enum SessionInput {
 }
 
 public enum SessionConnection {
+    public static func validateOwner(token: String, expectedUserID: String, backend: any SessionBackend) async throws -> Profile {
+        let profile = try await backend.validate(token: token)
+        guard expectedUserID.isEmpty ? ProfileSetup.validID(profile.id) : profile.id == expectedUserID else {
+            throw PulseError.accountMismatch
+        }
+        return profile
+    }
+
     public static func connect(raw: String, expectedUserID: String, backend: any SessionBackend, storage: any SessionStorage,
+        prepareOwner: @Sendable (Profile) async throws -> Void = { _ in },
+        activate: (@Sendable (String) async -> Void)? = nil,
         progress: @Sendable (ConnectionStage) async -> Void = { _ in }) async throws -> Profile {
         let token = try SessionInput.normalize(raw)
         await progress(.validating)
-        let profile = try await backend.validate(token: token)
-        guard expectedUserID.isEmpty ? ProfileSetup.validID(profile.id) : profile.id == expectedUserID else { throw PulseError.accountMismatch }
+        let profile = try await validateOwner(token: token, expectedUserID: expectedUserID, backend: backend)
+        try Task.checkCancellation()
+        try await prepareOwner(profile)
         await progress(.saving)
         try await storage.saveSession(token)
-        await backend.useSession(token)
+        if let activate { await activate(token) }
+        else { await backend.useSession(token) }
         await progress(.connected)
         return profile
     }

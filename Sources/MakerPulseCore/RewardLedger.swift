@@ -171,7 +171,7 @@ public enum RewardLedger {
         }
         account.rewardChanges = Array(changes.suffix(1000)); state.account = account; return alerts
     }
-    public static func ingest(_ balance: RewardBalance, transactions: [RewardTransaction]?, walletTransactions: [WalletTransaction]?, into state: inout LibraryState, at date: Date, ledgerObservedAt: Date? = nil) -> [Activity] {
+    public static func ingest(_ balance: RewardBalance, transactions: [RewardTransaction]?, walletTransactions: [WalletTransaction]?, into state: inout LibraryState, at date: Date, ledgerObservedAt: Date? = nil, metricObservedAt: [RewardMetric: Date] = [:]) -> [Activity] {
         repair(&state, resolveChanges: false)
         var account = state.account ?? AccountState()
         let previous = account.balance, previousWallet = account.walletTransactions
@@ -197,21 +197,25 @@ public enum RewardLedger {
         for metric in changed where account.preferences.balanceNotifications.contains(metric) {
             let delta = balance[metric]! - previous!.balance[metric]!
             let start = account.balanceDates[metric] ?? previous!.date
+            let observedAt = metricObservedAt[metric] ?? date
             let id = "balance:\(metric.rawValue):\(account.balanceRevision)"
-            let reason = metric == .cashEstimate ? estimateExplanation : metric.isCash ? WalletAnalytics.reconciledReason(metric: metric, delta: delta, currency: balance.currency(for: metric), previous: previousWallet, current: walletTransactions, observedBefore: start, now: date) : "Pending ledger match."
-            let activity = Activity(id: id, date: date, title: "\(metric.title) \(delta > 0 ? "+" : "")\(AccountAnalytics.decimalText(delta))\(metric.isCash ? " " + (balance.currency(for: metric) ?? "currency unavailable") : " points")", detail: reason, symbol: metric.isCash ? "banknote" : "sparkles", presentation: ActivityPresentation(rewardMetric: metric, rewardDelta: delta, originalTimestamp: false))
+            let reason = metric == .cashEstimate ? estimateExplanation : metric.isCash ? WalletAnalytics.reconciledReason(metric: metric, delta: delta, currency: balance.currency(for: metric), previous: previousWallet, current: walletTransactions, observedBefore: start, now: observedAt) : "Pending ledger match."
+            let activity = Activity(id: id, date: observedAt, title: "\(metric.title) \(delta > 0 ? "+" : "")\(AccountAnalytics.decimalText(delta))\(metric.isCash ? " " + (balance.currency(for: metric) ?? "currency unavailable") : " points")", detail: reason, symbol: metric.isCash ? "banknote" : "sparkles", presentation: ActivityPresentation(rewardMetric: metric, rewardDelta: delta, originalTimestamp: false))
             state.activity.insert(activity, at: 0)
             if metric.isCash { alerts.append(activity) }
             if !metric.isCash || metric == .cashEstimate {
-                var change = RewardChange(activityID: id, metric: metric, delta: delta, start: start, end: date, notificationIssued: metric.isCash)
+                var change = RewardChange(activityID: id, metric: metric, delta: delta, start: start, end: observedAt, notificationIssued: metric.isCash)
                 if metric == .cashEstimate, account.balanceDates[.exclusivePoints] == account.balanceDates[.cashEstimate] {
                     change.relatedExclusiveDelta = relatedPoints(before: previous!.balance, after: balance)
                 }
                 account.rewardChanges = (account.rewardChanges ?? []) + [change]
             }
         }
-        for metric in RewardMetric.allCases where balance[metric] != nil { account.balanceDates[metric] = date }
         var merged = balance; if let previous { merged.preserveMissing(from: previous.balance) }
+        for metric in RewardMetric.allCases {
+            if balance[metric] != nil { account.balanceDates[metric] = metricObservedAt[metric] ?? date }
+            else if merged[metric] == nil { account.balanceDates[metric] = nil }
+        }
         account.balance = BalanceSample(date: date, balance: merged); state.account = account
         alerts += resolve(into: &state, at: ledgerObservedAt ?? date, allowNotifications: true)
         // Include newly enriched estimate details in this cycle's local banner.

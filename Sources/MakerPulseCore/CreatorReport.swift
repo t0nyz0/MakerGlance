@@ -46,6 +46,17 @@ public struct CreatorReport: Codable, Equatable, Sendable {
     public var history: [CreatorDaily]?
     public var historyStatus: String?
     public var availableMetrics: [CreatorMetric] { CreatorMetric.allCases.filter { key in rows.contains { $0.metrics[key] != nil } } }
+
+    public func preservingDailyHistory(from saved: CreatorReport?) -> CreatorReport {
+        guard history == nil, let saved, saved.scope == scope, saved.period == period,
+              let cachedHistory = saved.history?.filter({ !$0.metrics.isEmpty }), !cachedHistory.isEmpty else { return self }
+
+        var report = self
+        report.history = cachedHistory
+        let status = historyStatus ?? "Daily web report unavailable."
+        report.historyStatus = status + " Showing the previously saved daily history for this period."
+        return report
+    }
 }
 public struct CreatorDaily: Codable, Identifiable, Equatable, Sendable {
     public var date: Date
@@ -82,17 +93,29 @@ public enum CreatorHistoryParser {
         let props = root["props"]["pageProps"].object != nil ? root["props"]["pageProps"] : root["pageProps"]
         guard props["__N_REDIRECT"].string == nil, let rows = props["statisticalData"]["dateList"].array else { throw PulseError.authentication }
         let formatter = DateFormatter(); formatter.calendar = CreatorPeriod.calendar; formatter.timeZone = CreatorPeriod.calendar.timeZone; formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.dateFormat = "yyyy-MM-dd"; formatter.isLenient = false
-        var seen = Set<Date>()
-        return try rows.compactMap { row -> CreatorDaily? in
+        var days: [Date: [CreatorMetric: Decimal]] = [:]
+        for row in rows {
             guard let text = row["intervalVal"].string, let date = formatter.date(from: String(text.prefix(10))) else { throw PulseError.malformed("Creator Center UTC daily dates") }
-            guard date >= period.start, date <= period.end, seen.insert(date).inserted else { return nil }
+            guard date >= period.start, date <= period.end else { continue }
             var values: [CreatorMetric: Decimal] = [:]
             for (metric, field) in [(CreatorMetric.views,"view"),(.impressions,"impression"),(.followers,"follower"),(.likes,"like"),(.saves,"collect"),(.downloads,"download"),(.prints,"print"),(.boosts,"boost"),(.points,"point"),(.reportedRegularPoints,"pointRegular"),(.reportedExclusivePoints,"pointExclusive")] { values[metric] = row[field].decimal }
             let regular = row["pointFromSyncSourceRegular"].object != nil ? row["pointFromSyncSourceRegular"] : row["pointSyncSourceRegular"]
             let exclusive = row["pointFromSyncSourceExclusive"].object != nil ? row["pointFromSyncSourceExclusive"] : row["pointSyncSourceExclusive"]
             values[.regularPoints] = regular["default"].decimal; values[.regularPointsCN] = regular["cn"].decimal
             values[.exclusivePoints] = exclusive["default"].decimal; values[.exclusivePointsCN] = exclusive["cn"].decimal
-            return CreatorDaily(date: date, metrics: values)
-        }.sorted { $0.date < $1.date }
+            guard !values.isEmpty else { continue }
+            var known = days[date] ?? [:]
+            for (metric, value) in values {
+                if let prior = known[metric], prior != value {
+                    throw PulseError.malformed("conflicting Creator Center values for the same UTC day")
+                }
+                known[metric] = value
+            }
+            days[date] = known
+        }
+        // An empty list is a valid result. A nonempty list with no usable
+        // observations for the requested period cannot replace a saved chart.
+        guard rows.isEmpty || !days.isEmpty else { throw PulseError.malformed("Creator Center daily metrics for the requested period") }
+        return days.map { CreatorDaily(date: $0.key, metrics: $0.value) }.sorted { $0.date < $1.date }
     }
 }

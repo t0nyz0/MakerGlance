@@ -7,6 +7,13 @@ enum DirectMessageKeychain {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: AppIdentity.keychainService,
             kSecAttrAccount as String: "makerworld-direct-messages-v1"]
     }
+    static func exists() throws -> Bool {
+        // An item-only lookup does not retrieve its token.
+        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        if status == errSecItemNotFound { return false }
+        guard status == errSecSuccess else { throw AccessError(status: status) }
+        return true
+    }
     static func read() throws -> DirectMessageCredential? {
         var request = query; request[kSecReturnData as String] = true; request[kSecMatchLimit as String] = kSecMatchLimitOne
         var value: CFTypeRef?
@@ -21,7 +28,6 @@ enum DirectMessageKeychain {
         let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecItemNotFound {
             var entry = query; entry[kSecValueData as String] = data
-            entry[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
             let added = SecItemAdd(entry as CFDictionary, nil)
             guard added == errSecSuccess else { throw AccessError(status: added) }
         } else if status != errSecSuccess { throw AccessError(status: status) }

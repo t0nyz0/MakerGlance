@@ -18,6 +18,15 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private struct FirstSetupCredentialError: LocalizedError {
+    let ownerID: String
+    let underlying: any Error
+
+    var errorDescription: String? {
+        "MakerWorld profile \(ownerID) was saved for public monitoring. To enable private data, retry sign-in for that profile. \(underlying.localizedDescription)"
+    }
+}
+
 @MainActor final class AppModel: ObservableObject {
     @Published var state = LibraryState()
     @Published var performanceSamples: [Sample] = []
@@ -50,6 +59,7 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
     @Published var auditAppearance: AppearanceChoice? { didSet { applyAppearance() } }
     @Published var accountSessionAvailable = false
     @Published var restoringSession = true
+    @Published private(set) var accountOperationInProgress = false
     @Published var profileLive = false
     @Published var printSearch = ""
     @Published var printOutcome = PrintOutcome.all
@@ -65,10 +75,15 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
     @Published var inboxStatus = "Connect a Bambu session in Settings to load the private inbox."
     @Published var directMessagesStatus = "Connect direct messages in Settings to check for new messages."
     @Published var directMessagesConnected = false
+    @Published private(set) var canRemoveSavedDirectMessageCredential = false
+    @Published private(set) var removingDirectMessageCredential = false
     @Published var connectingDirectMessages = false
     private var directMessagesSyncing = false
     private var directMessageCredential: DirectMessageCredential?
     private var directMessageGeneration = 0
+    private var directMessageAuthorization: Task<DirectMessageCredential, any Error>?
+    private var directMessageSnapshot: Task<DirectMessageBatch, any Error>?
+    private var directMessageSaveTask: Task<Void, any Error>?
     private let directMessageAPI = DirectMessageService()
     @Published var rewardsStatus = "Connect a Bambu session in Settings to load private balances."
     @Published var walletStatus = "Wallet data has not been verified."
@@ -84,6 +99,10 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
     var isolatedQA: Bool { CommandLine.arguments.contains("--qa-library") }
     var isDemo: Bool { CommandLine.arguments.contains("--demo") }
     private var storage: Storage?
+    private let libraryWrites = LibraryWriteQueue()
+    private var accountSessionGeneration: UInt64 = 0
+    private var connectionRefresh = ConnectionRefresh()
+    var libraryAvailable: Bool { loaded && storage != nil }
     private var verificationWindow: NSWindow?
     private var pollingTask: Task<Void, Never>?
     private var calendarObservers: [NSObjectProtocol] = []
@@ -118,7 +137,12 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
         guard !isDemo, !isolatedQA else { return }
         switch ActivityLinks.notificationDestination(for: identifier, activities: state.activity, followers: state.followers) {
         case .profile(let url):
-            if !NSWorkspace.shared.open(url) { showMain(.activity) }
+            if NSWorkspace.shared.open(url) {
+                if ActivityAlerts.markRead([identifier], in: &state) { save() }
+                removeSystemNotifications(for: [identifier])
+            } else {
+                showMain(.activity)
+            }
         case .followers:
             analyticsSection = .community; showMain(.creator)
         case .activity:
@@ -170,9 +194,10 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
             NSApp.terminate(nil); return
         }
         do {
-            let store = try Storage(url: databaseURL); storage = store
+            let store = try Storage(url: databaseURL)
             if isDemo {
                 try await DemoScene.install(in: self, store: store)
+                storage = store
                 if let flag = CommandLine.arguments.firstIndex(of: "--demo-capture"), CommandLine.arguments.indices.contains(flag + 1) {
                     try await DemoScene.capture(in: self, directory: URL(fileURLWithPath: CommandLine.arguments[flag + 1]))
                     NSApp.terminate(nil)
@@ -193,18 +218,21 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
             if !(state.account?.preferences.eventNotifications.contains(.device) ?? false) {
                 state.activity.removeAll { $0.presentation?.kind == .device || $0.title == "Printer update" }
             }
-            if state.account != nil { try await store.commit(state) }
-            balanceHistory = rewardsHistory; loaded = true
+            let migratePolling = state.preferences.pollingSelectionVersion == nil
+            if state.preferences.pollingSelectionVersion == nil {
+                if state.preferences.pollingMinutes == 15 { state.preferences.pollingMinutes = 10 }
+                state.preferences.pollingSelectionVersion = 1
+            }
+            if state.account != nil || migratePolling { try await store.commit(state) }
+            storage = store
+            balanceHistory = rewardsHistory
+            loaded = true
+            if !isolatedQA { AppDelegate.current?.connectNotificationHandler(to: self) }
             if markReadWhenLibraryLoads {
                 markReadWhenLibraryLoads = false
                 activitySurfaceOpened()
             }
             if CommandLine.arguments.contains("--open-settings") { destination = .settings }
-            if state.preferences.pollingSelectionVersion == nil {
-                if state.preferences.pollingMinutes == 15 { state.preferences.pollingMinutes = 10 }
-                state.preferences.pollingSelectionVersion = 1
-                try await store.commit(state)
-            }
             applyAppearance()
             await loadHistory()
             var previousChecks: [String: [Metric: MetricObservation]] = [:]
@@ -230,6 +258,7 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
                 NSApp.terminate(nil); return
             }
             if state.preferences.userID.isEmpty {
+                await restoreDirectMessages()
                 restoringSession = false; connection = "Choose a profile"; destination = .settings
                 status = "Set up your creator profile in Settings"
                 authenticationStatus = "Connect your own account below, or enter its public numeric user ID."
@@ -256,32 +285,25 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
             }
             do {
                 if let token = try await Task.detached(priority: .userInitiated, operation: { try SessionKeychain.read() }).value {
-                    await api.useSession(token); connection = "Keychain session available"; accountSessionAvailable = true
+                    _ = try await SessionConnection.validateOwner(token: token, expectedUserID: state.preferences.userID, backend: api)
+                    await activateAccountSession(token)
+                    connection = "Keychain session available"
                     authenticationStatus = "Your saved session is available. Private feeds refresh in the background."
                 }
             } catch { connection = "Public API · Keychain unavailable"; privateIssues.append("Saved session unavailable: \(error.localizedDescription)") }
-            if accountSessionAvailable {
-                do {
-                    if let saved = try await Task.detached(priority: .userInitiated, operation: { try DirectMessageKeychain.read() }).value {
-                        if saved.profileID == state.preferences.userID, saved.expiresAt > Date() {
-                            directMessageCredential = saved; directMessagesConnected = true
-                            directMessagesStatus = "Saved direct-message connection available."
-                        } else { directMessagesStatus = "Reconnect direct messages in Settings. Saved activity is preserved." }
-                    }
-                } catch { directMessagesStatus = error.localizedDescription }
-            }
+            await restoreDirectMessages()
             restoringSession = false
             if !accountSessionAvailable { if privateIssues.isEmpty { connection = "Public API" }; authenticationStatus = privateIssues.first ?? "No saved session is available. Connect below to refresh private data." }
             await publicRefresh.value
             if accountSessionAvailable, !syncing, !liveInbox {
-                let events = await refreshPrivate(forceLedgers: auditDirectory != nil)
-                await notify(events)
+                await refreshPrivateAndNotify(forceLedgers: auditDirectory != nil)
             }
             if let flag = CommandLine.arguments.firstIndex(of: "--ui-audit"), CommandLine.arguments.indices.contains(flag + 1) {
                 if accountSessionAvailable { await loadCreator(scope: .models, period: CreatorPeriod()) }
                 await captureAudit(directory: URL(fileURLWithPath: CommandLine.arguments[flag + 1]))
             }
         } catch {
+            storage = nil
             loaded = true; restoringSession = false; issues = [error.localizedDescription]; status = "Local storage needs attention"
             if isDemo, CommandLine.arguments.contains("--demo-capture") {
                 let output = FileManager.default.temporaryDirectory.appendingPathComponent("MakerGlance-Demo-CaptureFailure.txt")
@@ -300,29 +322,39 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
     func refresh(forceFollowers: Bool = true, forceLedgers: Bool = false) async {
         ImageRefresh.shared.retry()
         if isDemo { status = "Offline demo · fictional observations"; return }
-        guard !syncing, !privateSyncing, !printsLoading, !connectingDirectMessages, !state.preferences.userID.isEmpty, let storage else { return }
-        syncing = true; issues = []; defer { syncing = false }
+        guard !syncing, !privateSyncing, !printsLoading, !connectingDirectMessages,
+              !state.preferences.userID.isEmpty, libraryAvailable else { return }
+        syncing = true
+        issues = []
+        defer {
+            syncing = false
+            launchPendingConnectionRefresh()
+        }
         let userID = state.preferences.userID
         var freshEvents: [Activity] = []
         var successful = 0
         status = "Updating profile…"
         do {
             let profile = try await api.profile(userID: userID)
-            var next = state; let date = Date()
-            let events = Analytics.ingestProfile(profile, into: &next, at: date)
-            try await storage.commit(next, samples: ["profile": Sample(date: date, counts: profile.counts)])
-            acceptObservation(next); freshEvents += events; successful += 1
+            guard profile.id == userID else { throw PulseError.accountMismatch }
+            let date = Date()
+            let events = try await updateLibrary(samples: ["profile": Sample(date: date, counts: profile.counts)]) {
+                Analytics.ingestProfile(profile, into: &$0, at: date)
+            }
+            freshEvents += events; successful += 1
             profileLive = !isolatedQA
         } catch { issues.append("Profile: \(error.localizedDescription)") }
         status = "Updating model library…"
         do {
             let models = try await api.models(userID: userID)
-            var next = state; let date = Date()
-            let events = Analytics.ingestModels(models, into: &next, at: date)
+            let date = Date()
             let samples = Dictionary(models.map { ("model:\($0.id)", Sample(date: date, counts: $0.counts)) }, uniquingKeysWith: { a, _ in a })
-            try await storage.commit(next, samples: samples)
+            let events = try await updateLibrary(samples: samples) {
+                Analytics.ingestModels(models, into: &$0, at: date)
+            }
             for design in models { modelActivitySamples[design.id, default: []].append(Sample(date: date, counts: design.counts)) }
-            acceptObservation(next); freshEvents += events; successful += 1
+            rebuildModelActivity()
+            freshEvents += events; successful += 1
             modelCheckRecency.recordSuccessful(models, at: date)
             latestModelIncreases = modelCheckRecency.increases
         } catch { issues.append("Models: \(error.localizedDescription)") }
@@ -331,14 +363,19 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
             status = "Checking all follower pages…"
             do {
                 let followers = try await api.followers(userID: userID)
-                var next = state
-                let events = Analytics.ingestFollowers(followers, into: &next, at: Date())
-                try await storage.commit(next)
-                acceptObservation(next); freshEvents += events; successful += 1
+                let events = try await updateLibrary {
+                    Analytics.ingestFollowers(followers, into: &$0, at: Date())
+                }
+                freshEvents += events; successful += 1
             } catch { issues.append("Followers: \(error.localizedDescription)") }
         }
-        freshEvents += await refreshPrivate(forceLedgers: forceLedgers)
+        let sessionGeneration = accountSessionGeneration
+        let directGeneration = directMessageGeneration
+        let privateEvents = await refreshPrivate(forceLedgers: forceLedgers, withinFullRefresh: true)
         await loadHistory()
+        if sessionGeneration == accountSessionGeneration {
+            freshEvents += privateEvents.filter { directGeneration == directMessageGeneration || !$0.id.hasPrefix("direct:") }
+        }
         await notify(freshEvents)
         status = issues.isEmpty ? "Up to date · saved on this Mac" : successful > 0 ? "Partially updated · saved history preserved" : "Offline · showing saved history"
         schedulePolling()
@@ -347,6 +384,8 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
 
     private func loadHistory() async {
         guard let storage else { return }
+        do { balanceHistory = try await storage.balanceChartHistory() }
+        catch { issues.append(error.localizedDescription) }
         do {
             var output: [String: [Sample]] = [:]
             output["profile"] = try await storage.history(entity: "profile", limit: 2000)
@@ -361,7 +400,6 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
             }
             modelActivitySamples = activity
             rebuildModelActivity()
-            balanceHistory = try await storage.balanceHistory()
             await loadDailyBaselines()
         } catch { issues.append(error.localizedDescription) }
     }
@@ -383,77 +421,161 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
     func profileDayGrowth(_ metric: Metric) -> DayGrowth {
         DayGrowth.evaluate(metric: metric, baseline: dailyBaselines["profile"]?[metric], current: state.profile?.counts ?? Counts())
     }
-    @discardableResult func refreshPrivate(forceLedgers: Bool = false) async -> [Activity] {
-        guard !privateSyncing, let storage, await api.hasSession else { return [] }
-        privateSyncing = true; defer { privateSyncing = false }
+    private func requireAccountSession(_ generation: UInt64) throws {
+        try Task.checkCancellation()
+        guard accountSessionAvailable, generation == accountSessionGeneration else { throw CancellationError() }
+    }
+
+    private func refreshPrivateAndNotify(forceLedgers: Bool = false) async {
+        let generation = accountSessionGeneration
+        let directGeneration = directMessageGeneration
+        let events = await refreshPrivate(forceLedgers: forceLedgers)
+        guard generation == accountSessionGeneration else { return }
+        await notify(events.filter { directGeneration == directMessageGeneration || !$0.id.hasPrefix("direct:") })
+    }
+
+    @discardableResult func refreshPrivate(forceLedgers: Bool = false, withinFullRefresh: Bool = false) async -> [Activity] {
+        guard !privateSyncing, let storage, accountSessionAvailable else { return [] }
+        let generation = accountSessionGeneration
+        let userID = state.preferences.userID
+        connectionRefresh.started(withinFullRefresh ? .full : .privateFeeds, generation: generation)
+        privateSyncing = true
+        defer {
+            privateSyncing = false
+            launchPendingConnectionRefresh()
+        }
         privateIssues = []
         var alerts: [Activity] = []
         inboxStatus = "Loading account activity…"
         do {
             let events = try await api.accountEvents()
-            var next = state
-            let fresh = AccountAnalytics.ingestEvents(events, into: &next, at: Date())
-            try await storage.commit(next); acceptObservation(next); alerts += fresh
+            let fresh = try await updateLibrary(validate: { try requireAccountSession(generation) }) {
+                return AccountAnalytics.ingestEvents(events, into: &$0, at: Date())
+            }
+            try requireAccountSession(generation)
+            alerts += fresh
             liveInbox = true
             inboxStatus = "Private inbox synced. Read status is local to MakerGlance."
-        } catch { inboxStatus = error.localizedDescription; privateIssues.append("Inbox: \(error.localizedDescription)") }
+        } catch {
+            guard generation == accountSessionGeneration, !(error is CancellationError) else { return [] }
+            inboxStatus = error.localizedDescription
+            privateIssues.append("Inbox: \(error.localizedDescription)")
+        }
         alerts += await refreshDirectMessages()
+        guard generation == accountSessionGeneration else { return [] }
         rewardsStatus = "Loading points and cash estimate…"
         do {
             var balance = try await api.pointsBalance()
             let balanceObservedAt = Date()
             var warnings: [String] = []
+            var walletObservedAt: Date?
+            try requireAccountSession(generation)
             do { balance = try await api.cashEstimate(into: balance) }
             catch { warnings.append("Cash estimate unavailable: \(error.localizedDescription)") }
-            do { balance = try await api.walletBalance(into: balance); walletStatus = "Wallet remaining-to-transfer and pending-income fields verified." }
-            catch { walletStatus = "Wallet unavailable: \(error.localizedDescription)"; privateIssues.append(walletStatus) }
+            try requireAccountSession(generation)
+            do {
+                balance = try await api.walletBalance(into: balance)
+                walletObservedAt = Date()
+                try requireAccountSession(generation)
+                walletStatus = "Wallet remaining-to-transfer and pending-income fields verified."
+            } catch {
+                try requireAccountSession(generation)
+                walletStatus = "Wallet unavailable: \(error.localizedDescription)"
+                privateIssues.append(walletStatus)
+            }
             var transactions: [RewardTransaction]?
             let account = state.account
             let pointsChanged = [RewardMetric.regularPoints, .exclusivePoints].contains { balance[$0] != nil && balance[$0] != account?.balance?.balance[$0] }
             let pendingRetry = (account?.rewardChanges?.contains { !$0.notificationIssued && $0.matchedIDs.isEmpty } ?? false) && (account?.lastTransactionSync.map { Date().timeIntervalSince($0) >= 300 } ?? true)
             let pointsDue = pendingRetry || account?.ledgerReasonVersion != RewardLedger.version || pointsChanged || account?.transactionsImported != true || (account?.lastTransactionSync.map { Date().timeIntervalSince($0) >= 3600 } ?? true) || (account?.transactions.contains { $0.localIdentity == true && $0.id.split(separator: ":").count == 3 } ?? false)
             if pointsDue || forceLedgers {
-                do { transactions = try await api.rewardTransactions(userID: state.preferences.userID); livePointsLedger = true }
+                do {
+                    transactions = try await api.rewardTransactions(userID: userID)
+                    try requireAccountSession(generation)
+                    livePointsLedger = true
+                }
                 catch { warnings.append("Points ledger unavailable: \(error.localizedDescription)") }
             }
+            try requireAccountSession(generation)
             var walletTransactions: [WalletTransaction]?
             let walletChanged = [RewardMetric.cashAvailable, .cashPending, .cashIncome].contains { balance[$0] != nil && balance[$0] != account?.balance?.balance[$0] }
             let walletDue = walletChanged || (account?.lastWalletSync.map { Date().timeIntervalSince($0) >= 3600 } ?? true)
             if walletDue || forceLedgers {
-                do { walletTransactions = try await api.walletTransactions(); liveWalletLedger = true; walletStatus += " Income ledger verified." }
-                catch { walletStatus += " Income ledger unavailable: \(error.localizedDescription)"; privateIssues.append("Wallet income ledger: \(error.localizedDescription)") }
+                do {
+                    walletTransactions = try await api.walletTransactions()
+                    try requireAccountSession(generation)
+                    liveWalletLedger = true
+                    walletStatus += " Income ledger verified."
+                } catch {
+                    try requireAccountSession(generation)
+                    walletStatus += " Income ledger unavailable: \(error.localizedDescription)"
+                    privateIssues.append("Wallet income ledger: \(error.localizedDescription)")
+                }
             }
-            let snapshot = state, observedBalance = balance, ledger = transactions, walletLedger = walletTransactions
+            let observedBalance = balance, ledger = transactions, walletLedger = walletTransactions
             let date = balanceObservedAt, ledgerTime = Date()
-            let result = await Task.detached(priority: .utility) {
-                var next = snapshot
-                let fresh = AccountAnalytics.ingestRewards(observedBalance, transactions: ledger, walletTransactions: walletLedger, into: &next, at: date, ledgerObservedAt: ledgerTime)
-                return (next, fresh)
-            }.value
-            try await storage.commit(result.0, balance: BalanceSample(date: date, balance: balance))
-            acceptObservation(result.0); alerts += result.1
+            let metricTimes: [RewardMetric: Date] = walletObservedAt.map { time in
+                [.cashAvailable: time, .cashPending: time, .cashIncome: time, .cashTransferred: time, .cashWithdrawing: time]
+            } ?? [:]
+            let fresh = try await commitLibrary(balance: BalanceSample(date: date, balance: balance),
+                                                 validate: { try requireAccountSession(generation) }) { current in
+                try requireAccountSession(generation)
+                return await Task.detached(priority: .utility) {
+                    var next = current
+                    let fresh = AccountAnalytics.ingestRewards(observedBalance, transactions: ledger,
+                        walletTransactions: walletLedger, into: &next, at: date, ledgerObservedAt: ledgerTime, metricObservedAt: metricTimes)
+                    return (next, fresh)
+                }.value
+            }
+            try requireAccountSession(generation)
+            alerts += fresh
             liveRewards = true
-            balanceHistory = try await storage.balanceHistory()
+            if !withinFullRefresh {
+                let history = try await storage.balanceChartHistory()
+                try requireAccountSession(generation)
+                balanceHistory = history
+            }
             rewardsStatus = warnings.isEmpty ? "Balances refreshed. Ledger reasons are matched to observed changes; pending point matches retry before the hourly check." : warnings.joined(separator: "\n")
             privateIssues += warnings
-        } catch { rewardsStatus = error.localizedDescription; privateIssues.append("Rewards: \(error.localizedDescription)") }
+        } catch {
+            guard generation == accountSessionGeneration, !(error is CancellationError) else { return [] }
+            rewardsStatus = error.localizedDescription
+            privateIssues.append("Rewards: \(error.localizedDescription)")
+        }
+        guard generation == accountSessionGeneration else { return [] }
         await refreshPrintHistory(forceFull: forceLedgers, withinPrivateRefresh: true)
         await writeConnectionDiagnostics()
-        return alerts
+        return generation == accountSessionGeneration ? alerts : []
     }
     func refreshPrintHistory(forceFull: Bool = false, withinPrivateRefresh: Bool = false) async {
-        guard !printsLoading, let storage, accountSessionAvailable, !isDemo else { return }
+        guard !printsLoading, libraryAvailable, accountSessionAvailable, !isDemo else { return }
         if !withinPrivateRefresh && (syncing || privateSyncing) { return }
-        printsLoading = true; printsStatus = "Reading cloud print history…"; defer { printsLoading = false }
+        let generation = accountSessionGeneration
+        let userID = state.preferences.userID
+        printsLoading = true
+        printsStatus = "Reading cloud print history…"
+        defer {
+            printsLoading = false
+            launchPendingConnectionRefresh()
+        }
         do {
             let known = myPrints
             let full = forceFull || known?.lastFullSync.map { Date().timeIntervalSince($0) >= 3600 } ?? true
             let batch = try await api.printTasks(known: known, forceFull: full)
-            var next = state; var history = next.printHistory ?? PrintHistory(accountID: state.preferences.userID)
-            try history.merge(batch, accountID: state.preferences.userID, at: Date()); next.printHistory = history
-            try await storage.commit(next); acceptObservation(next); livePrintHistory = true
+            let history = try await updateLibrary(validate: { try requireAccountSession(generation) }) { next in
+                var history = next.printHistory ?? PrintHistory(accountID: userID)
+                try history.merge(batch, accountID: userID, at: Date())
+                next.printHistory = history
+                return history
+            }
+            try requireAccountSession(generation)
+            livePrintHistory = true
             printsStatus = "Last checked " + (history.lastSync?.formatted(date: .abbreviated, time: .shortened) ?? "just now") + (batch.complete ? " · complete cloud crawl saved." : " · recent and unfinished jobs checked. Full history refreshes hourly.")
-        } catch { printsStatus = "Print history could not refresh: " + error.localizedDescription + " Saved jobs are preserved."; privateIssues.append("My Prints: " + error.localizedDescription) }
+        } catch {
+            guard generation == accountSessionGeneration, !(error is CancellationError) else { return }
+            printsStatus = "Print history could not refresh: " + error.localizedDescription + " Saved jobs are preserved."
+            privateIssues.append("My Prints: " + error.localizedDescription)
+        }
         await writeConnectionDiagnostics()
     }
     func setEventNotification(_ kind: EventKind, enabled: Bool) {
@@ -461,9 +583,8 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
         if enabled { account.preferences.eventNotifications.insert(kind) } else { account.preferences.eventNotifications.remove(kind) }
         state.account = account
         if !enabled {
-            let ids = state.activity.filter { $0.presentation?.kind == kind }.map(\.id)
-            state.dismissedActivityIDs = (state.dismissedActivityIDs ?? []).union(ids)
-            state.activity.removeAll { ids.contains($0.id) }
+            let ids = LocalControls.removeRemoteActivities(for: [kind], in: &state)
+            removeSystemNotifications(for: ids)
         }
         save()
     }
@@ -479,20 +600,29 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
     }
 
     func connectDirectMessages() async {
-        guard !isDemo, !isolatedQA, !isRefreshing, accountSessionAvailable else { return }
+        guard !isDemo, !isolatedQA, !isRefreshing, !restoringSession, !removingDirectMessageCredential,
+              !accountOperationInProgress, accountSessionAvailable else { return }
         connectingDirectMessages = true; directMessageGeneration += 1
         directMessageCredential = nil; directMessagesConnected = false
         let generation = directMessageGeneration
-        defer { connectingDirectMessages = false }
+        defer {
+            connectingDirectMessages = false
+            launchPendingConnectionRefresh()
+        }
         directMessagesStatus = "Connecting direct messages… Complete any normal macOS Keychain prompt."
         do {
-            let session = try await api.authorizeDirectMessages(using: directMessageAPI, profileID: state.preferences.userID)
+            let profileID = state.preferences.userID
+            let authorize = Task { try await api.authorizeDirectMessages(using: directMessageAPI, profileID: profileID) }
+            directMessageAuthorization = authorize
+            defer { directMessageAuthorization = nil }
+            let session = try await authorize.value
             guard generation == directMessageGeneration else { return }
-            try await Task.detached(priority: .userInitiated) { try DirectMessageKeychain.save(session) }.value
-            guard generation == directMessageGeneration else {
-                try? await Task.detached(priority: .userInitiated) { try DirectMessageKeychain.delete() }.value
-                return
-            }
+            let save = Task.detached(priority: .userInitiated) { try DirectMessageKeychain.save(session) }
+            directMessageSaveTask = save
+            defer { directMessageSaveTask = nil }
+            try await save.value
+            guard generation == directMessageGeneration else { return }
+            canRemoveSavedDirectMessageCredential = true
             directMessageCredential = session; directMessagesConnected = true
             let alerts = await refreshDirectMessages()
             await notify(alerts)
@@ -502,8 +632,36 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
         await writeConnectionDiagnostics()
     }
 
+    private func restoreDirectMessages() async {
+        guard !removingDirectMessageCredential else { return }
+        let generation = directMessageGeneration
+        do {
+            if accountSessionAvailable {
+                let saved = try await Task.detached(priority: .userInitiated) { try DirectMessageKeychain.read() }.value
+                guard generation == directMessageGeneration, accountSessionAvailable else { return }
+                canRemoveSavedDirectMessageCredential = saved != nil
+                guard let saved else { return }
+                if saved.profileID == state.preferences.userID, saved.expiresAt > Date() {
+                    directMessageCredential = saved
+                    directMessagesConnected = true
+                    directMessagesStatus = "Saved direct-message connection available."
+                } else {
+                    directMessagesStatus = "Reconnect direct messages in Settings. Saved activity is preserved."
+                }
+            } else {
+                let exists = try await Task.detached(priority: .userInitiated) { try DirectMessageKeychain.exists() }.value
+                guard generation == directMessageGeneration else { return }
+                canRemoveSavedDirectMessageCredential = exists
+            }
+        } catch {
+            guard generation == directMessageGeneration else { return }
+            canRemoveSavedDirectMessageCredential = true
+            directMessagesStatus = error.localizedDescription
+        }
+    }
+
     @discardableResult private func refreshDirectMessages() async -> [Activity] {
-        guard !isDemo, !isolatedQA, !directMessagesSyncing, let session = directMessageCredential, let storage else { return [] }
+        guard !isDemo, !isolatedQA, !directMessagesSyncing, let session = directMessageCredential else { return [] }
         guard session.expiresAt > Date() else {
             directMessageCredential = nil; directMessagesConnected = false
             directMessagesStatus = "Direct-message connection expired. Reconnect in Settings; saved activity is preserved."
@@ -514,16 +672,27 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
         directMessagesStatus = "Checking direct messages…"
         do {
             let date = Date()
-            let batch = try await directMessageAPI.snapshot(session: session, known: state.account?.directMessages, at: date)
+            let known = state.account?.directMessages
+            let snapshot = Task { try await directMessageAPI.snapshot(session: session, known: known, at: date) }
+            directMessageSnapshot = snapshot
+            defer { directMessageSnapshot = nil }
+            let batch = try await snapshot.value
             guard generation == directMessageGeneration else { return [] }
-            var next = state, account = next.account ?? AccountState(), metadata = next.account?.directMessages
-            let alerts = try DirectMessageAnalytics.ingest(batch, profileID: state.preferences.userID, metadata: &metadata, into: &next,
-                at: date, notificationsEnabled: account.preferences.allowsDirectMessageAlerts)
-            account.directMessages = metadata; next.account = account
-            try Task.checkCancellation()
-            try await storage.commit(next); acceptObservation(next)
+            let alerts = try await updateLibrary(validate: {
+                guard generation == directMessageGeneration else { throw CancellationError() }
+            }) { next in
+                var account = next.account ?? AccountState()
+                var metadata = account.directMessages
+                let result = try DirectMessageAnalytics.ingest(batch, profileID: next.preferences.userID,
+                    metadata: &metadata, into: &next, at: date, notificationsEnabled: account.preferences.allowsDirectMessageAlerts)
+                account.directMessages = metadata
+                next.account = account
+                return result
+            }
             guard generation == directMessageGeneration else { return [] }
-            directMessagesStatus = "Direct messages checked. Read status stays local; message bodies are not stored."
+            directMessagesStatus = batch.hasMoreHistory
+                ? "Direct-message catch-up saved. The next refresh will continue checking older messages."
+                : "Direct messages checked. Read status stays local; message bodies are not stored."
             return alerts
         } catch {
             guard generation == directMessageGeneration else { return [] }
@@ -535,11 +704,29 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
         }
     }
 
-    func disconnectDirectMessages() {
-        guard !isDemo, !isolatedQA else { return }
-        directMessageGeneration += 1; directMessageCredential = nil; directMessagesConnected = false
-        do { try DirectMessageKeychain.delete(); directMessagesStatus = "Direct-message connection removed. Saved activity is preserved." }
-        catch { directMessagesStatus = error.localizedDescription }
+    func disconnectDirectMessages() async {
+        guard !isDemo, !isolatedQA, !removingDirectMessageCredential else { return }
+        removingDirectMessageCredential = true
+        defer { removingDirectMessageCredential = false }
+        invalidateDirectMessageSession()
+        if let save = directMessageSaveTask { _ = try? await save.value }
+        await finishPendingLibraryWrite()
+        do {
+            try await Task.detached(priority: .userInitiated) { try DirectMessageKeychain.delete() }.value
+            canRemoveSavedDirectMessageCredential = false
+            directMessagesStatus = "Direct-message connection removed. Saved activity is preserved."
+        } catch {
+            canRemoveSavedDirectMessageCredential = true
+            directMessagesStatus = error.localizedDescription
+        }
+    }
+
+    private func invalidateDirectMessageSession() {
+        directMessageGeneration += 1
+        directMessageAuthorization?.cancel()
+        directMessageSnapshot?.cancel()
+        directMessageCredential = nil
+        directMessagesConnected = false
     }
     func delta(for model: Design, metric: Metric = .likes) -> Int? {
         let samples = histories["model:\(model.id)"] ?? []
@@ -562,8 +749,11 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
     func save() {
         guard let storage else { return }
         Task {
-            let snapshot = state
-            do { try await storage.commit(snapshot) }
+            do {
+                try await libraryWrites.perform {
+                    try await storage.commit(state)
+                }
+            }
             catch { issues.append(error.localizedDescription) }
         }
     }
@@ -623,25 +813,78 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
         for design in state.models { var rule = state.watches[design.id] ?? WatchRule(); rule.enabled = enabled; state.watches[design.id] = rule }
         save()
     }
-    private func acceptObservation(_ observation: LibraryState) {
-        var next = observation
-        var editedWhileSaving = LocalControls.preserve(from: state, in: &next)
-        if let current = state.creatorReport, current.fetchedAt > (next.creatorReport?.fetchedAt ?? .distantPast) { next.creatorReport = current; editedWhileSaving = true }
-        state = next
-        rebuildModelActivity()
-        if editedWhileSaving { save() }
+    private func updateLibrary<Result: Sendable>(samples: [String: Sample] = [:],
+        validate: @MainActor () throws -> Void = {},
+        _ update: @MainActor (inout LibraryState) throws -> Result) async throws -> Result {
+        try await commitLibrary(samples: samples, validate: validate) { current in
+            try validate()
+            var next = current
+            let result = try update(&next)
+            return (next, result)
+        }
+    }
+
+    private func finishPendingLibraryWrite() async {
+        // A write already handed to SQLite can finish. Disconnect waits for
+        // it to drain and generation checks reject any later responses.
+        await Task { @MainActor in try? await libraryWrites.perform {} }.value
+    }
+
+    private func commitLibrary<Result: Sendable>(samples: [String: Sample] = [:], balance: BalanceSample? = nil,
+        validate: @MainActor () throws -> Void = {},
+        _ prepare: @MainActor (LibraryState) async throws -> (LibraryState, Result)) async throws -> Result {
+        guard let storage else { throw PulseError.database("The library is unavailable for saving") }
+        return try await libraryWrites.perform {
+            let (observation, result) = try await prepare(state)
+            try Task.checkCancellation()
+            try validate()
+            try await storage.commit(observation, samples: samples, balance: balance)
+            var next = observation
+            // Preserve any local read, dismiss or preference edits made while
+            // SQLite was saving. Profile setup alone establishes the owner.
+            var editedWhileSaving = false
+            if next.account == nil, let preferences = state.account?.preferences {
+                next.account = AccountState()
+                next.account?.preferences = preferences
+                editedWhileSaving = true
+            }
+            if LocalControls.preserve(from: state, in: &next) { editedWhileSaving = true }
+            if next.preferences.userID != observation.preferences.userID {
+                next.preferences.userID = observation.preferences.userID
+                next.preferences.handle = observation.preferences.handle
+                editedWhileSaving = true
+            }
+            state = next
+            rebuildModelActivity()
+            if editedWhileSaving { save() }
+            return result
+        }
     }
     func loadCreator(scope: CreatorScope, period: CreatorPeriod) async {
-        guard !creatorLoading, let storage else { return }
+        guard !creatorLoading, libraryAvailable, accountSessionAvailable else { return }
+        let generation = accountSessionGeneration
         creatorLoading = true; creatorStatus = "Loading \(scope.title.lowercased()) for \(period.startText) through \(period.endText) UTC…"
         defer { creatorLoading = false }
+        switch scope {
+        case .models: liveCreator = false; liveCreatorDaily = false
+        case .profiles: liveCreatorProfiles = false; liveCreatorProfilesDaily = false
+        }
         do {
             let report = try await api.creatorReport(scope: scope, period: period)
-            var next = state; next.creatorReport = report
-            try await storage.commit(next); acceptObservation(next)
-            liveCreator = true; liveCreatorDaily = !(report.history?.isEmpty ?? true)
+            try await updateLibrary(validate: { try requireAccountSession(generation) }) {
+                $0.creatorReport = report.preservingDailyHistory(from: $0.creatorReport)
+            }
+            try requireAccountSession(generation)
+            let dailyVerified = !(report.history?.isEmpty ?? true)
+            switch scope {
+            case .models: liveCreator = true; liveCreatorDaily = dailyVerified
+            case .profiles: liveCreatorProfiles = true; liveCreatorProfilesDaily = dailyVerified
+            }
             creatorStatus = "Verified read-only report · \(report.rows.count) rows returned by MakerWorld."
-        } catch { creatorStatus = error.localizedDescription + " Your last saved report is preserved." }
+        } catch {
+            guard generation == accountSessionGeneration, !(error is CancellationError) else { return }
+            creatorStatus = error.localizedDescription + " Your last saved report is preserved."
+        }
         await writeConnectionDiagnostics()
     }
     func updateWatch(_ id: String, _ change: (inout WatchRule) -> Void) {
@@ -649,41 +892,65 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
     }
     func clearActivity(_ id: String? = nil) {
         let ids = Set(state.activity.filter { id == nil || $0.id == id }.map(\.id))
+        guard id == nil || !ids.isEmpty else { return }
         state.dismissedActivityIDs = (state.dismissedActivityIDs ?? []).union(ids)
         state.activity.removeAll { ids.contains($0.id) }
         save()
-        // Notifications are coalesced, so discard delivered summaries as well.
-        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+        if id == nil {
+            removeAllSystemNotifications()
+        } else {
+            removeSystemNotifications(for: ids)
+        }
     }
     func markAllRead() {
-        for i in state.activity.indices { state.activity[i].isRead = true }; save()
-        if !isolatedQA, !isDemo { UNUserNotificationCenter.current().removeAllDeliveredNotifications() }
+        if ActivityAlerts.markRead(in: &state) { save() }
+        removeAllSystemNotifications()
+    }
+    private func removeAllSystemNotifications() {
+        guard !isolatedQA, !isDemo else { return }
+        let center = UNUserNotificationCenter.current()
+        center.removeAllPendingNotificationRequests()
+        center.removeAllDeliveredNotifications()
+    }
+    private func removeSystemNotifications(for ids: Set<String>) {
+        guard !isolatedQA, !isDemo, !ids.isEmpty else { return }
+        // A summary is one system notification. Remove it if it contains a
+        // dismissed row, leaving unrelated summaries and local rows intact.
+        let matchingIDs: @Sendable ([UNNotificationRequest]) -> [String] = { requests in
+            requests.compactMap { request -> String? in
+                let recorded = request.content.userInfo[ActivityAlerts.requestActivityIDsKey] as? [String]
+                return ActivityAlerts.requestIncludesActivity(identifier: request.identifier, recordedIDs: recorded, matching: ids)
+                    ? request.identifier : nil
+            }
+        }
+        UNUserNotificationCenter.current().getPendingNotificationRequests { @Sendable requests in
+            let matching = matchingIDs(requests)
+            if !matching.isEmpty {
+                UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: matching)
+            }
+        }
+        UNUserNotificationCenter.current().getDeliveredNotifications { @Sendable notifications in
+            let matching = matchingIDs(notifications.map(\.request))
+            if !matching.isEmpty {
+                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: matching)
+            }
+        }
     }
     func enableNotifications() async {
-        guard !isDemo else { return }
+        guard !isolatedQA, !isDemo else { return }
         do {
             state.preferences.notificationsEnabled = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound])
             save(); await refreshNotificationStatus()
         } catch { issues.append("Notifications: \(error.localizedDescription)") }
     }
     func refreshNotificationStatus() async {
+        guard !isolatedQA, !isDemo else { return }
         let s = await UNUserNotificationCenter.current().notificationSettings()
         notificationStatus = switch s.authorizationStatus { case .authorized, .provisional: "Allowed"; case .denied: "Disabled in System Settings"; default: "Not enabled" }
     }
     private func notify(_ events: [Activity]) async {
-        let events = ActivityAlerts.pending(events, in: state).filter { event in
-            guard !(state.dismissedActivityIDs ?? []).contains(event.id) else { return false }
-            if event.id.hasPrefix("direct:") {
-                return (directMessageCredential?.expiresAt ?? .distantPast) > Date()
-                    && (state.account?.preferences.allowsDirectMessageAlerts ?? true)
-            }
-            if let kind = event.presentation?.kind,
-               !(state.account?.preferences.eventNotifications.contains(kind) ?? AccountPreferences().eventNotifications.contains(kind)) { return false }
-            if event.id.hasPrefix("balance:") { return true }
-            guard let id = event.modelID, let rule = state.watches[id] else { return true }
-            if let metric = event.presentation?.metric { return rule.enabled && rule.allows(metric) }
-            if event.presentation?.kind == .boost { return rule.enabled && rule.boosts }
-            return true
+        let events = ActivityAlerts.pending(events, in: state).filter {
+            !$0.id.hasPrefix("direct:") || (directMessageCredential?.expiresAt ?? .distantPast) > Date()
         }
         guard !isolatedQA, !isDemo, state.preferences.notificationsEnabled, !events.isEmpty else { return }
         // Coalesce a busy polling cycle into one notification; every event remains
@@ -692,35 +959,118 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
         content.title = events.count == 1 ? events[0].title : "\(events.count) MakerWorld updates"
         content.body = events.count == 1 ? events[0].detail : events.prefix(3).map { "\($0.title): \($0.detail)" }.joined(separator: "\n")
         content.sound = .default
-        let id = events.map(\.id).sorted().joined(separator: "|")
-        do { try await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) }
+        let activityIDs = events.map(\.id).sorted()
+        content.userInfo[ActivityAlerts.requestActivityIDsKey] = activityIDs
+        let id = activityIDs.joined(separator: "|")
+        let accountGeneration = accountSessionGeneration
+        let messageGeneration = directMessageGeneration
+        let includesAccountEvents = activityIDs.contains { $0.hasPrefix("remote:") || $0.hasPrefix("balance:") }
+        let includesDirectMessages = activityIDs.contains { $0.hasPrefix("direct:") }
+        let center = UNUserNotificationCenter.current()
+        do {
+            try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+            let sessionChanged = (includesAccountEvents && accountSessionGeneration != accountGeneration)
+                || (includesDirectMessages && directMessageGeneration != messageGeneration)
+            // A click, settings change, or disconnect can race system delivery.
+            if sessionChanged || !state.preferences.notificationsEnabled || ActivityAlerts.pending(events, in: state).count != events.count {
+                center.removePendingNotificationRequests(withIdentifiers: [id])
+                center.removeDeliveredNotifications(withIdentifiers: [id])
+            }
+        }
         catch { issues.append("Update saved, notification delivery failed: \(error.localizedDescription)") }
     }
-    func connect(token raw: String) async throws {
-        guard !isDemo else { throw PulseError.incomplete("demo has no account connection") }
-        do {
-            let isFirstSetup = state.preferences.userID.isEmpty
-            guard !isFirstSetup || (state.profile == nil && state.models.isEmpty && state.followers.isEmpty && state.account == nil && state.activity.isEmpty) else { throw PulseError.accountMismatch }
-            let profile = try await SessionConnection.connect(raw: raw, expectedUserID: state.preferences.userID, backend: api, storage: KeychainSessionStorage()) { [weak self] stage in
-                await MainActor.run { self?.authenticationStatus = stage.message }
-            }
-            if isFirstSetup {
-                try ProfileSetup.adopt(profile, into: &state)
-                try await storage?.commit(state)
-                destination = .overview
-            }
-            connection = "Connected securely"; accountSessionAvailable = true
-            await writeConnectionDiagnostics()
-            if !syncing { Task { if isFirstSetup { await refresh() } else { let events = await refreshPrivate(); await notify(events) } } }
-        } catch { authenticationStatus = error.localizedDescription; await writeConnectionDiagnostics(); throw error }
+    private func beginAccountOperation() throws {
+        guard !isDemo, !isolatedQA else { throw PulseError.database("Account setup is unavailable in preview mode") }
+        guard libraryAvailable else { throw PulseError.database("The library is unavailable. Reopen MakerGlance after resolving the storage error.") }
+        guard !accountOperationInProgress, !restoringSession else {
+            throw PulseError.database("Wait for the current account operation to finish")
+        }
+        accountOperationInProgress = true
     }
+
+    private var canStartConnectionRefresh: Bool {
+        libraryAvailable && accountSessionAvailable && !accountOperationInProgress && !isRefreshing
+    }
+
+    private func launchPendingConnectionRefresh() {
+        guard connectionRefresh.isPending, canStartConnectionRefresh else { return }
+        Task {
+            guard let scope = connectionRefresh.readyScope(generation: accountSessionGeneration,
+                                                            ready: canStartConnectionRefresh) else { return }
+            switch scope {
+            case .full: await refresh()
+            case .privateFeeds: await refreshPrivateAndNotify()
+            }
+        }
+    }
+
+    private func activateAccountSession(_ token: String, refresh: ConnectionRefresh.Scope? = nil) async {
+        accountSessionGeneration &+= 1
+        accountSessionAvailable = false
+        connectionRefresh.cancel()
+        await api.useSession(token)
+        if let refresh { connectionRefresh.request(refresh, generation: accountSessionGeneration) }
+        accountSessionAvailable = true
+        privateIssues.removeAll()
+    }
+
+    func connect(token raw: String) async throws {
+        try beginAccountOperation()
+        defer {
+            accountOperationInProgress = false
+            launchPendingConnectionRefresh()
+        }
+        let ownerID = state.preferences.userID
+        let isFirstSetup = ownerID.isEmpty
+        do {
+            _ = try await SessionConnection.connect(raw: raw, expectedUserID: ownerID, backend: api,
+                storage: KeychainSessionStorage(), prepareOwner: { profile in
+                    try await self.bindSessionOwner(profile, existingOwner: ownerID)
+                }, activate: { token in
+                    await self.activateAccountSession(token, refresh: isFirstSetup ? .full : .privateFeeds)
+                }, progress: { stage in
+                    await self.reportConnectionStage(stage)
+                })
+            connection = "Connected securely"
+            if isFirstSetup { destination = .overview }
+            if directMessageCredential == nil { await restoreDirectMessages() }
+            await writeConnectionDiagnostics()
+        } catch {
+            var failure: any Error = error
+            if isFirstSetup && !state.preferences.userID.isEmpty && !accountSessionAvailable {
+                connection = "Public API"
+                failure = FirstSetupCredentialError(ownerID: state.preferences.userID, underlying: error)
+                Task { await refresh() }
+            }
+            authenticationStatus = failure.localizedDescription
+            await writeConnectionDiagnostics()
+            throw failure
+        }
+    }
+
+    private func bindSessionOwner(_ profile: Profile, existingOwner: String) async throws {
+        guard state.preferences.userID == existingOwner else { throw PulseError.accountMismatch }
+        // Commit ownership before Keychain changes. A failed adoption leaves
+        // both the saved token and the API session untouched.
+        if existingOwner.isEmpty {
+            try await updateLibrary { try ProfileSetup.adopt(profile, into: &$0) }
+        }
+    }
+
+    private func reportConnectionStage(_ stage: ConnectionStage) {
+        authenticationStatus = stage.message
+    }
+
     func configurePublicProfile(id raw: String) async throws {
-        guard !isDemo else { throw PulseError.incomplete("demo has no account connection") }
-        let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard ProfileSetup.validID(id), state.preferences.userID.isEmpty else { throw PulseError.malformed("numeric user ID") }
+        try beginAccountOperation()
+        defer { accountOperationInProgress = false }
+        let input = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ProfileSetup.validID(input), state.preferences.userID.isEmpty else { throw PulseError.malformed("numeric user ID") }
+        let digits = input.drop(while: { $0 == "0" })
+        let id = digits.isEmpty ? "0" : String(digits)
         let profile = try await api.profile(userID: id)
-        try ProfileSetup.adopt(profile, into: &state)
-        try await storage?.commit(state)
+        guard profile.id == id else { throw PulseError.accountMismatch }
+        try await updateLibrary { try ProfileSetup.adopt(profile, into: &$0) }
         connection = "Public API"; destination = .overview
         Task { await refresh() }
     }
@@ -740,9 +1090,35 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
         }
     }
-    func disconnect() {
-        do { try SessionKeychain.delete(); disconnectDirectMessages(); Task { await api.useSession(nil) }; connection = "Public API"; accountSessionAvailable = false; inboxStatus = "Connect in Settings to refresh the private inbox."; rewardsStatus = "Connect in Settings to refresh private balances." }
-        catch { issues.append(error.localizedDescription) }
+    func disconnect() async {
+        guard !isDemo, !isolatedQA, !accountOperationInProgress, !restoringSession else { return }
+        accountOperationInProgress = true
+        defer { accountOperationInProgress = false }
+        accountSessionGeneration &+= 1
+        connectionRefresh.cancel()
+        invalidateDirectMessageSession()
+        accountSessionAvailable = false
+        privateIssues.removeAll()
+        liveInbox = false; liveRewards = false; livePointsLedger = false; liveWalletLedger = false
+        livePrintHistory = false; liveCreator = false; liveCreatorDaily = false
+        liveCreatorProfiles = false; liveCreatorProfilesDaily = false
+        connection = "Public API"
+        inboxStatus = "Connect in Settings to refresh the private inbox."
+        rewardsStatus = "Connect in Settings to refresh private balances."
+        printsStatus = "Connect in Settings to refresh cloud print history."
+        walletStatus = "Connect in Settings to refresh the wallet."
+        creatorStatus = "Connect in Settings to refresh Creator Center reports."
+        await api.useSession(nil)
+        await disconnectDirectMessages()
+        await finishPendingLibraryWrite()
+        do {
+            try await Task.detached(priority: .userInitiated) { try SessionKeychain.delete() }.value
+            authenticationStatus = "Saved Bambu session removed."
+        } catch {
+            authenticationStatus = "Could not remove the saved Bambu session from Keychain. Try removing it again."
+            privateIssues.append(authenticationStatus)
+        }
+        await writeConnectionDiagnostics()
     }
 
     // Explicit developer verification mode captures this app's own rendered
@@ -914,8 +1290,6 @@ enum AnalyticsSection: String, CaseIterable, Identifiable {
             }
             if accountSessionAvailable, let original = state.creatorReport {
                 await loadCreator(scope: .profiles, period: original.period)
-                liveCreatorProfiles = state.creatorReport?.scope == .profiles
-                liveCreatorProfilesDaily = liveCreatorProfiles && !(state.creatorReport?.history?.isEmpty ?? true)
                 destination = .creator; analyticsSection = .creator; auditScheme = .light
                 try await Task.sleep(for: .milliseconds(800)); scroll(0); try snapshot("creator-profiles")
                 state.creatorReport = original; save()

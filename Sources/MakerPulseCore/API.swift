@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 public struct HTTPResult: Sendable {
     public var data: Data
@@ -33,96 +34,123 @@ public actor MakerWorldAPI: SessionBackend {
     private let minimumInterval: TimeInterval
     private var nextRequest = Date.distantPast
     private var sessionToken: String?
+    private var sessionGeneration: UInt64 = 0
+    private var directMessageGrants: [UUID: Task<DirectMessageCredential, Error>] = [:]
+    private struct AuthorizedSession: Sendable {
+        let token: String
+        let generation: UInt64
+    }
     public private(set) var schemaDiagnostics: [String: String] = [:]
     public init(transport: any HTTPTransport = URLSessionTransport(), minimumInterval: TimeInterval = 0.4) {
         self.transport = transport; self.minimumInterval = minimumInterval
     }
-    public func useSession(_ token: String?) { sessionToken = token }
+    public func useSession(_ token: String?) {
+        sessionGeneration &+= 1
+        sessionToken = token
+        for grant in directMessageGrants.values { grant.cancel() }
+        directMessageGrants.removeAll()
+    }
     public var hasSession: Bool { sessionToken != nil }
+
+    private func authorization() throws -> AuthorizedSession {
+        guard let sessionToken else { throw PulseError.authentication }
+        return AuthorizedSession(token: sessionToken, generation: sessionGeneration)
+    }
 
     // Only an explicit Settings action requests a chat token. Polling never
     // creates or renews one because upstream can sign out another chat client.
     public func authorizeDirectMessages(using service: DirectMessageService, profileID: String) async throws -> DirectMessageCredential {
-        guard let sessionToken else { throw PulseError.authentication }
-        return try await service.authorize(bambuToken: sessionToken, profileID: profileID)
+        try Task.checkCancellation()
+        let session = try authorization()
+        let identifier = UUID()
+        let grant = Task { try await service.authorize(bambuToken: session.token, profileID: profileID) }
+        directMessageGrants[identifier] = grant
+        defer { directMessageGrants.removeValue(forKey: identifier) }
+        let credential = try await withTaskCancellationHandler {
+            try await grant.value
+        } onCancel: {
+            grant.cancel()
+        }
+        try Task.checkCancellation()
+        guard session.generation == sessionGeneration else { throw CancellationError() }
+        return credential
     }
 
     public func accountEvents() async throws -> [AccountEvent] {
-        guard let token = sessionToken else { throw PulseError.authentication }
+        let session = try authorization()
         // These six category values are verified in MakerWorld's own pages.
         var events: [AccountEvent] = []
         for (type, kind) in [(1, EventKind.comment), (2, .model), (3, .system), (4, .device), (5, .community), (6, .crowdfunding)] {
             let rows: [AccountEvent] = try await Pagination.collect { offset, limit in
-                try await self.eventPage(type: type, kind: kind, offset: offset, limit: limit, token: token)
+                try await self.eventPage(type: type, kind: kind, offset: offset, limit: limit, session: session)
             }
             events += rows
         }
         var seen = Set<String>()
         return events.filter { seen.insert($0.id).inserted }
     }
-    private func eventPage(type: Int, kind: EventKind, offset: Int, limit: Int, token: String) async throws -> Page<AccountEvent> {
-        let data = try await request(path: "/v1/user-service/my/messages", query: ["type": "\(type)", "offset": "\(offset)", "limit": "\(limit)"], token: token)
+    private func eventPage(type: Int, kind: EventKind, offset: Int, limit: Int, session: AuthorizedSession) async throws -> Page<AccountEvent> {
+        let data = try await authorizedRequest(path: "/v1/user-service/my/messages", query: ["type": "\(type)", "offset": "\(offset)", "limit": "\(limit)"], session: session)
         // Capture shapes from the newest page only, without private field values.
         if offset == 0 { schemaDiagnostics["inbox-\(type)"] = SchemaDiagnostics.describeInbox(data) }
         return try AccountParser.events(data, group: kind)
     }
     public func printTasks(known: PrintHistory?, forceFull: Bool) async throws -> PrintTaskBatch {
-        guard let token = sessionToken else { throw PulseError.authentication }
+        let session = try authorization()
         return try await PrintTaskPagination.collect(known: known, forceFull: forceFull) { offset, limit in
-            try await self.printTaskPage(offset: offset, limit: limit, token: token)
+            try await self.printTaskPage(offset: offset, limit: limit, session: session)
         }
     }
-    private func printTaskPage(offset: Int, limit: Int, token: String) async throws -> Page<PrintJob> {
-        let data = try await request(path: "/v1/user-service/my/tasks", query: ["offset": "\(offset)", "limit": "\(limit)"], token: token)
+    private func printTaskPage(offset: Int, limit: Int, session: AuthorizedSession) async throws -> Page<PrintJob> {
+        let data = try await authorizedRequest(path: "/v1/user-service/my/tasks", query: ["offset": "\(offset)", "limit": "\(limit)"], session: session)
         schemaDiagnostics["my-prints"] = SchemaDiagnostics.describe(data)
         return try PrintTaskParser.page(data)
     }
 
     public func pointsBalance() async throws -> RewardBalance {
-        guard let token = sessionToken else { throw PulseError.authentication }
-        return try AccountParser.points(await request(path: "/v1/point-service/point-bill/progress", token: token))
+        try AccountParser.points(await authorizedRequest(path: "/v1/point-service/point-bill/progress", session: authorization()))
     }
     public func creatorReport(scope: CreatorScope, period: CreatorPeriod) async throws -> CreatorReport {
-        guard let token = sessionToken else { throw PulseError.authentication }
-        let data = try await request(path: "/v1/design-user-service/my/creatortools/\(scope.path)/list", query: ["startDate": period.startText, "endDate": period.endText, "keyword": ""], token: token)
+        let session = try authorization()
+        let data = try await authorizedRequest(path: "/v1/design-user-service/my/creatortools/\(scope.path)/list", query: ["startDate": period.startText, "endDate": period.endText, "keyword": ""], session: session)
         schemaDiagnostics["creator-\(scope.rawValue)"] = SchemaDiagnostics.describe(data)
         var report = try CreatorParser.report(data, scope: scope, period: period)
         do {
-            let html = try await request(path: "/en/my/data-overview/\(scope == .models ? "model" : "printProfile")", query: ["startDate": period.startText, "endDate": period.endText], token: token, website: true)
+            let html = try await authorizedRequest(path: "/en/my/data-overview/\(scope == .models ? "model" : "printProfile")", query: ["startDate": period.startText, "endDate": period.endText], session: session, website: true)
             let next = try CreatorHistoryParser.nextData(from: html)
             report.history = try CreatorHistoryParser.history(next, period: period)
             report.historyStatus = "Verified daily Creator Center data · UTC+0."
+        } catch is CancellationError {
+            throw CancellationError()
         } catch { report.historyStatus = "Daily web report unavailable: \(error.localizedDescription) The API period table is preserved." }
         return report
     }
     public func cashEstimate(into balance: RewardBalance) async throws -> RewardBalance {
-        guard let token = sessionToken else { throw PulseError.authentication }
-        return try AccountParser.cashProgress(await request(path: "/v1/point-service/cash-redeem/progress", token: token), into: balance)
+        try AccountParser.cashProgress(await authorizedRequest(path: "/v1/point-service/cash-redeem/progress", session: authorization()), into: balance)
     }
     public func walletBalance(into balance: RewardBalance) async throws -> RewardBalance {
-        guard let token = sessionToken else { throw PulseError.authentication }
-        return try AccountParser.wallet(await request(path: "/v1/wallet-service/summary", token: token), into: balance)
+        try AccountParser.wallet(await authorizedRequest(path: "/v1/wallet-service/summary", session: authorization()), into: balance)
     }
     public func walletTransactions() async throws -> [WalletTransaction] {
-        guard let token = sessionToken else { throw PulseError.authentication }
+        let session = try authorization()
         return try await Pagination.collect { offset, limit in
-            try await self.walletTransactionPage(offset: offset, limit: limit, token: token)
+            try await self.walletTransactionPage(offset: offset, limit: limit, session: session)
         }
     }
-    private func walletTransactionPage(offset: Int, limit: Int, token: String) async throws -> Page<WalletTransaction> {
-        let data = try await request(path: "/v1/wallet-service/income/details", query: ["offset": "\(offset)", "limit": "\(limit)"], token: token)
+    private func walletTransactionPage(offset: Int, limit: Int, session: AuthorizedSession) async throws -> Page<WalletTransaction> {
+        let data = try await authorizedRequest(path: "/v1/wallet-service/income/details", query: ["offset": "\(offset)", "limit": "\(limit)"], session: session)
         schemaDiagnostics["wallet-ledger"] = SchemaDiagnostics.describe(data)
         return try WalletParser.transactions(data)
     }
     public func rewardTransactions(userID: String) async throws -> [RewardTransaction] {
         try validateID(userID)
-        guard let token = sessionToken else { throw PulseError.authentication }
+        let session = try authorization()
         return try await LedgerPagination.collect { offset, limit in
-            try await self.transactionPage(offset: offset, limit: limit, token: token, userID: userID)
+            try await self.transactionPage(offset: offset, limit: limit, session: session, userID: userID)
         }
     }
-    private func transactionPage(offset: Int, limit: Int, token: String, userID: String) async throws -> Page<RewardTransaction> {
-        let data = try await request(path: "/v1/point-service/point-bill/my", query: ["offset": "\(offset)", "limit": "\(limit)", "filter": "all"], token: token)
+    private func transactionPage(offset: Int, limit: Int, session: AuthorizedSession, userID: String) async throws -> Page<RewardTransaction> {
+        let data = try await authorizedRequest(path: "/v1/point-service/point-bill/my", query: ["offset": "\(offset)", "limit": "\(limit)", "filter": "all"], session: session)
         schemaDiagnostics["ledger"] = SchemaDiagnostics.describe(data)
         return try AccountParser.transactions(data, accountID: userID)
     }
@@ -139,7 +167,7 @@ public actor MakerWorldAPI: SessionBackend {
     }
     public func followers(userID: String) async throws -> [Follower] {
         try validateID(userID)
-        return try await Pagination.collect { offset, limit in
+        return try await Pagination.collect(confirmEndWithoutTotal: true) { offset, limit in
             try await self.followerPage(userID: userID, offset: offset, limit: limit)
         }
     }
@@ -169,7 +197,13 @@ public actor MakerWorldAPI: SessionBackend {
         guard !id.isEmpty, id.allSatisfy(\.isNumber) else { throw PulseError.malformed("numeric user ID") }
     }
 
-    private func request(path: String, query: [String: String] = [:], token: String? = nil, body: [String: String]? = nil, website: Bool = false) async throws -> Data {
+    private func authorizedRequest(path: String, query: [String: String] = [:],
+                                   session: AuthorizedSession, website: Bool = false) async throws -> Data {
+        try await request(path: path, query: query, token: session.token, website: website, generation: session.generation)
+    }
+
+    private func request(path: String, query: [String: String] = [:], token: String? = nil,
+                         body: [String: String]? = nil, website: Bool = false, generation: UInt64? = nil) async throws -> Data {
         var components = URLComponents(string: website ? "https://makerworld.com" : "https://api.bambulab.com")!
         components.path = path; components.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
         var req = URLRequest(url: components.url!)
@@ -181,18 +215,23 @@ public actor MakerWorldAPI: SessionBackend {
         }
         if let body { req.httpMethod = "POST"; req.httpBody = try JSONEncoder().encode(body); req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         var usedSavedSession = false
+        var activeGeneration = generation
         for attempt in 0..<4 {
             try Task.checkCancellation()
+            if let activeGeneration, activeGeneration != sessionGeneration { throw CancellationError() }
             let slot = max(nextRequest, Date())
             nextRequest = slot.addingTimeInterval(minimumInterval)
             let pause = slot.timeIntervalSinceNow
             if pause > 0 { try await Task.sleep(for: .seconds(pause)) }
+            if let activeGeneration, activeGeneration != sessionGeneration { throw CancellationError() }
             let response: HTTPResult
             do { response = try await transport.send(req) }
             catch {
+                if let activeGeneration, activeGeneration != sessionGeneration { throw CancellationError() }
                 guard body == nil, attempt < 3, !(error is CancellationError) else { throw error }
                 try await Task.sleep(for: .seconds(pow(2, Double(attempt)))); continue
             }
+            if let activeGeneration, activeGeneration != sessionGeneration { throw CancellationError() }
             if response.status == 429 || (500...599).contains(response.status) {
                 guard attempt < 3, body == nil else { throw PulseError.http(response.status) }
                 let delay = Self.retryDelay(header: response.headers["retry-after"], attempt: attempt)
@@ -202,6 +241,7 @@ public actor MakerWorldAPI: SessionBackend {
             if !website, (response.status == 401 || response.status == 403), body == nil, token == nil, !usedSavedSession, let sessionToken {
                 req.setValue("Bearer \(sessionToken)", forHTTPHeaderField: "Authorization")
                 usedSavedSession = true
+                activeGeneration = sessionGeneration
                 continue
             }
             if response.status == 401 { throw PulseError.authentication }
@@ -239,9 +279,16 @@ public enum APIParser {
         return value
     }
     private static func integer(_ object: [String: Any], _ key: String) -> Int? {
-        if let value = object[key] as? NSNumber { return value.intValue }
-        if let value = object[key] as? String { return Int(value) }
-        return nil
+        let count: Int?
+        if let value = object[key] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() {
+            count = value as? Int
+        } else if let value = object[key] as? String {
+            count = Int(value)
+        } else {
+            count = nil
+        }
+        guard let count, count >= 0 else { return nil }
+        return count
     }
     private static func counts(_ o: [String: Any], model: Bool = false) -> Counts {
         let makerCounts = o["MWCount"] as? [String: Any] ?? [:]
@@ -270,7 +317,8 @@ public enum APIParser {
         guard let hits = o["hits"] as? [[String: Any]] else { throw PulseError.malformed("followers") }
         return Page(items: try hits.map { item in
             let name = item["name"] as? String ?? "Maker"
-            return Follower(id: try id(item, key: "uid"), name: name, handle: item["handle"] as? String ?? name, avatar: item["avatar"] as? String)
+            let handle = (item["handle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return Follower(id: try id(item, key: "uid"), name: name, handle: handle, avatar: item["avatar"] as? String)
         }, total: integer(o, "total"))
     }
     public static func auth(_ data: Data) throws -> AuthResult {

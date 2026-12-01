@@ -25,6 +25,34 @@ final class WalletTests: XCTestCase {
         state = try JSONDecoder().decode(LibraryState.self, from: JSONEncoder().encode(state))
         XCTAssertTrue(AccountAnalytics.ingestRewards(pending, transactions: [], walletTransactions: [row()], into: &state, at: before.addingTimeInterval(3)).isEmpty)
     }
+    func testWalletReasonUsesBothWalletObservationBoundaries() throws {
+        let previousWalletDate = before.addingTimeInterval(2)
+        let currentPointsDate = before.addingTimeInterval(10)
+        let currentWalletDate = before.addingTimeInterval(12)
+        let ledgerDate = before.addingTimeInterval(14)
+        let initial = RewardBalance(regularPoints: 5, cashPending: 0, currency: "USD")
+        let changed = RewardBalance(regularPoints: 10, cashPending: 5, currency: "USD")
+        var state = LibraryState()
+        _ = AccountAnalytics.ingestRewards(initial, transactions: nil, walletTransactions: [], into: &state,
+                                           at: before, metricObservedAt: [.cashPending: previousWalletDate])
+        var alreadyPosted = row(id: "before-wallet-summary")
+        alreadyPosted.date = before.addingTimeInterval(1)
+        var postedWhileFetching = row(id: "during-wallet-fetch")
+        postedWhileFetching.date = before.addingTimeInterval(11)
+        var postedAfterSummary = row(id: "after-wallet-summary")
+        postedAfterSummary.date = before.addingTimeInterval(13)
+        let alerts = AccountAnalytics.ingestRewards(changed, transactions: nil,
+            walletTransactions: [alreadyPosted, postedWhileFetching, postedAfterSummary], into: &state,
+            at: currentPointsDate, ledgerObservedAt: ledgerDate, metricObservedAt: [.cashPending: currentWalletDate])
+        let alert = try XCTUnwrap(alerts.first)
+        XCTAssertTrue(alert.detail.contains("wallet entry during-wallet-fetch"), alert.detail)
+        XCTAssertFalse(alert.detail.contains("before-wallet-summary"))
+        XCTAssertFalse(alert.detail.contains("after-wallet-summary"))
+        XCTAssertEqual(alert.date, currentWalletDate)
+        XCTAssertEqual(state.account?.balanceDates[.cashPending], currentWalletDate)
+        XCTAssertEqual(state.account?.balanceDates[.regularPoints], currentPointsDate)
+        XCTAssertEqual(state.account?.balance?.date, currentPointsDate)
+    }
     func testPendingCompletionExplainsBothBalanceDirectionsByStableEntry() {
         let pending = row(), completed = row(status: 1)
         for (metric, delta) in [(RewardMetric.cashPending, Decimal(-5)), (.cashAvailable, Decimal(5))] {
@@ -47,5 +75,26 @@ final class WalletTests: XCTestCase {
         _ = AccountAnalytics.ingestRewards(RewardBalance(cashPending: 5, currency: "USD"), transactions: [], walletTransactions: [row()], into: &state, at: before)
         let alerts = AccountAnalytics.ingestRewards(RewardBalance(cashPending: 4, currency: "USD"), transactions: nil, into: &state, at: before.addingTimeInterval(2))
         XCTAssertEqual(state.account?.walletTransactions?.count, 1); XCTAssertTrue(alerts[0].detail.contains("Reason unavailable"))
+    }
+    func testPartialWalletCurrencyChangeDoesNotRelabelSavedAmounts() throws {
+        let initial = RewardBalance(cashEstimate: 4, cashAvailable: 10, cashPending: 20, currency: "USD")
+        var state = LibraryState()
+        _ = AccountAnalytics.ingestRewards(initial, transactions: nil, into: &state, at: before)
+
+        let sameCurrency = try AccountParser.wallet(Data(#"{"currency":"USD","remainingToTransfer":10}"#.utf8), into: RewardBalance())
+        _ = AccountAnalytics.ingestRewards(sameCurrency, transactions: nil, into: &state, at: before.addingTimeInterval(1))
+        XCTAssertEqual(state.account?.balance?.balance.cashPending, 20)
+        XCTAssertEqual(state.account?.balanceDates[.cashPending], before)
+
+        let newCurrency = try AccountParser.wallet(Data(#"{"currency":"EUR","remainingToTransfer":12}"#.utf8), into: RewardBalance())
+        let alerts = AccountAnalytics.ingestRewards(newCurrency, transactions: nil, into: &state, at: before.addingTimeInterval(2))
+        let merged = try XCTUnwrap(state.account?.balance?.balance)
+        XCTAssertTrue(alerts.isEmpty)
+        XCTAssertEqual(merged.cashAvailable, 12)
+        XCTAssertEqual(merged.currency(for: .cashAvailable), "EUR")
+        XCTAssertNil(merged.cashPending)
+        XCTAssertNil(state.account?.balanceDates[.cashPending])
+        XCTAssertEqual(merged.cashEstimate, 4)
+        XCTAssertEqual(merged.currency(for: .cashEstimate), "USD")
     }
 }

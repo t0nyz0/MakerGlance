@@ -49,6 +49,23 @@ final class AccountTests: XCTestCase {
         let next = AccountEvent(id: "b", kind: .reply, title: "Reply", detail: "Example")
         XCTAssertEqual(AccountAnalytics.ingestEvents([first, next], into: &state, at: date).count, 1)
     }
+    func testDisabledInboxCategoryDoesNotAppearDuringQuietBaselineOrReplayWhenEnabled() {
+        var state = LibraryState()
+        state.account = AccountState()
+        state.account?.preferences.eventNotifications = [.comment]
+        let date = Date()
+        let comment = AccountEvent(id: "baseline-comment", kind: .comment, title: "Comment", detail: "Example")
+        let boost = AccountEvent(id: "baseline-boost", kind: .boost, title: "Boost", detail: "Example")
+        XCTAssertTrue(AccountAnalytics.ingestEvents([comment, boost], into: &state, at: date).isEmpty)
+        XCTAssertEqual(state.activity.map(\.id), ["remote:baseline-comment"])
+        XCTAssertTrue(state.activity[0].isRead)
+        XCTAssertEqual(state.account?.seenEventIDs, ["baseline-comment", "baseline-boost"])
+
+        state.account?.preferences.eventNotifications.insert(.boost)
+        XCTAssertTrue(AccountAnalytics.ingestEvents([boost], into: &state, at: date).isEmpty)
+        let fresh = AccountEvent(id: "new-boost", kind: .boost, title: "Boost", detail: "Example")
+        XCTAssertEqual(AccountAnalytics.ingestEvents([fresh], into: &state, at: date).map(\.id), ["remote:new-boost"])
+    }
     func testBoostEventEnrichesMatchingMetricAlert() {
         var state = LibraryState(); let date = Date()
         state.activity = [Activity(id: "model:7:boosts:43", date: date, title: "+1 boost", detail: "Model", symbol: "bolt")]

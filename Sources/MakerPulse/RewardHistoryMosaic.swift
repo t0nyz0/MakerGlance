@@ -25,7 +25,9 @@ struct RewardHistoryMosaic: View {
                 }
             }
             Text("Shared observation span · each balance has its own scale. Cash charts use a single matching currency; missing balances are never substituted or converted.").appFont(size: 12).foregroundStyle(Palette.secondaryText)
-        }.onChange(of: samples.last?.date) { _, _ in now = Date() }
+        }
+        .onChange(of: samples.last?.date) { _, _ in now = Date() }
+        .onChange(of: range) { _, _ in now = Date() }
     }
     func points(_ metric: RewardMetric) -> [HistoryPoint] {
         samples.filter { $0.date >= interval.start && $0.date <= interval.end && (!metric.isCash || $0.balance.currency(for: metric) == balance?.currency(for: metric)) }.compactMap { sample in

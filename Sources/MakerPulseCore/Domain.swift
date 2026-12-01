@@ -55,8 +55,27 @@ public struct Follower: Codable, Identifiable, Equatable, Sendable {
     public var firstObservedAt: Date?
     public var baseline: Bool
     public var isFollowing: Bool
+    // Older builds used the display name when the service omitted the handle.
+    // A legacy match could be real or guessed, so resolve it after a fresh sync.
+    public private(set) var handleVerified: Bool?
+    // Preserve an already distinguishable legacy handle even if the display name later matches it.
+    private var retainedLegacyHandle: Bool?
+    public var profileHandle: String? {
+        guard !handle.isEmpty else { return nil }
+        if let handleVerified { return handleVerified ? handle : nil }
+        return retainedLegacyHandle == true || handle != name ? handle : nil
+    }
     public init(id: String, name: String, handle: String, avatar: String? = nil, firstObservedAt: Date? = nil, baseline: Bool = true, isFollowing: Bool = true) {
         self.id = id; self.name = name; self.handle = handle; self.avatar = avatar; self.firstObservedAt = firstObservedAt; self.baseline = baseline; self.isFollowing = isFollowing
+        handleVerified = !handle.isEmpty
+    }
+
+    mutating func retainHandle(from previous: Follower) {
+        guard id == previous.id, handle.isEmpty, let previousHandle = previous.profileHandle,
+              ActivityLinks.makerProfile(handle: previousHandle) != nil else { return }
+        handle = previousHandle
+        handleVerified = previous.handleVerified
+        if handleVerified == nil { retainedLegacyHandle = true }
     }
 }
 

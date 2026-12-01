@@ -35,11 +35,11 @@ The newer upstream sorted-conversation endpoint returned 404 on MakerWorld and i
 
 ## Baselines, completeness and alerts
 
-The first successful sync imports currently unread incoming messages quietly and records every direct-conversation sequence watermark. Subsequent refreshes fetch bounded explicit sequence ranges, including multiple messages between polls. Only new incoming user messages of supported types 101–105 can alert; outgoing, unrelated participants, typing, recall, unsupported controls and deleted messages do not.
+The first sync establishes a quiet baseline for currently unread incoming messages. Large backlogs can take several refreshes to check. Regular refreshes fetch bounded sequence ranges, including multiple messages between polls. Eligible alerts cover new incoming user messages of types 101–105.
 
 Stable identities are scoped to the monitored profile and conversation. Sequence-backed Activity IDs stay deterministic across restart, sparse ID enrichment and an older application round trip. Already-read messages fetched after another client read them can appear locally as read without an alert. Later remote reads do not change an existing local read/dismissed decision. Remote muted conversations remain visible but do not generate desktop alerts. Disabled alerts consume observations so enabling them cannot replay old messages.
 
-Every requested conversation and sequence map must be present. Deleted-history gaps and explicit `Msgs:null` are supported according to the verified contract; a missing conversation is a failed refresh, even when the envelope says success. Requests use at most 100 sequences per range, 5,000 sequences per refresh and 5,000 conversations. Over-budget, malformed, failed or cancelled refreshes do not commit a partial baseline.
+Every requested conversation and sequence map must be present. Deleted-history gaps and explicit `Msgs:null` are supported according to the verified contract. A missing requested conversation fails the refresh, even when the envelope says success. Requests use at most 100 sequences per range, 5,000 sequences per refresh and 5,000 conversations. A large message backlog resumes from the last range checked, and history present at the first sync stays quiet through later catch-up passes. Malformed, failed or cancelled batches leave the last saved watermark in place.
 
 The DM ledger and rows are also protected at the SQLite transaction boundary. A stale Creator/public/control save cannot erase a newer DM baseline. Local read and dismissed states win over pending delivery, and conflicting identity maps reject the transaction. Equal-time messages have a stable display order.
 

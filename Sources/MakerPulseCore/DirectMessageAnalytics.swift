@@ -1,11 +1,12 @@
 import Foundation
 import CryptoKit
 
-// A complete, metadata-only observation. No chat content is retained.
+// Metadata for completed sequence ranges. A budgeted batch may leave more history to check.
 public struct DirectMessageBatch: Sendable {
     public let conversations: [DirectMessageConversation]
     public let conversationTotal: Int
     public let unreadTotal: Int
+    public var hasMoreHistory: Bool { conversations.contains { $0.observedThroughSequence != nil } }
     public init(conversations: [DirectMessageConversation], conversationTotal: Int, unreadTotal: Int) throws {
         guard conversationTotal >= 0, unreadTotal >= 0,
             conversations.count == conversationTotal,
@@ -32,6 +33,7 @@ public struct DirectMessageState: Codable, Sendable, Equatable {
     public var aliases: [String: String] = [:]
     public var conversationWatermarks: [String: Date] = [:]
     public var sequenceWatermarks: [String: Int64]?
+    public var quietInitialSequenceCeilings: [String: Int64]?
     public init(profileKey: String, baselineAt: Date) {
         self.profileKey = profileKey; self.baselineAt = baselineAt; self.lastSync = baselineAt
     }
@@ -70,17 +72,28 @@ public enum DirectMessageAnalytics {
         for conversation in batch.conversations {
             let conversationKey = key([profileKey, conversation.conversationID])
             let previousSequence = next.sequenceWatermarks?[conversationKey]
+            let observedThrough = conversation.observedThroughSequence ?? conversation.maximumSequence
             guard (conversation.maximumSequence == nil) == (conversation.readSequence == nil),
                 conversation.maximumSequence.map({ $0 >= 0 }) ?? true,
                 conversation.readSequence.map({ $0 >= 0 }) ?? true else { throw PulseError.malformed("direct-message sequence") }
+            if let checkpoint = conversation.observedThroughSequence {
+                guard let maximum = conversation.maximumSequence, checkpoint >= 0, checkpoint < maximum else {
+                    throw PulseError.malformed("direct-message checkpoint")
+                }
+                if baseline {
+                    var ceilings = next.quietInitialSequenceCeilings ?? [:]
+                    ceilings[conversationKey] = maximum
+                    next.quietInitialSequenceCeilings = ceilings
+                }
+            }
             let messages = conversation.messages ?? conversation.latestMessage.map { [$0] } ?? []
             var observedSequences = Set<Int64>()
             for message in messages {
                 let aliases = message.identityKeys.map { key([conversationKey, $0]) }
                 guard !aliases.isEmpty, message.sentAt.timeIntervalSince1970.isFinite,
                     message.sentAt <= date.addingTimeInterval(300) else { throw PulseError.malformed("direct-message metadata") }
-                if let maximum = conversation.maximumSequence {
-                    guard let sequence = message.sequence, sequence > 0, sequence <= maximum,
+                if let observedThrough {
+                    guard let sequence = message.sequence, sequence > 0, sequence <= observedThrough,
                         observedSequences.insert(sequence).inserted else { throw PulseError.malformed("direct-message sequence") }
                 }
                 let knownIDs = Set(aliases.compactMap { next.aliases[$0] })
@@ -108,11 +121,14 @@ public enum DirectMessageAnalytics {
                     detail: "A MakerWorld direct message was received. Open MakerWorld to view it.", symbol: "bubble.left.and.bubble.right",
                     isRead: remotelyRead, presentation: ActivityPresentation(originalTimestamp: true))
                 additions.append(activity)
-                if !baseline, !remotelyRead, notificationsEnabled, conversation.receiveOption == .normal { alerts.append(activity) }
+                let isInitialHistory = baseline || message.sequence.map { sequence in
+                    next.quietInitialSequenceCeilings?[conversationKey].map { sequence <= $0 } ?? false
+                } == true
+                if !isInitialHistory, !remotelyRead, notificationsEnabled, conversation.receiveOption == .normal { alerts.append(activity) }
             }
-            if let maximum = conversation.maximumSequence {
+            if let observedThrough {
                 var watermarks = next.sequenceWatermarks ?? [:]
-                watermarks[conversationKey] = max(previousSequence ?? 0, maximum)
+                watermarks[conversationKey] = max(previousSequence ?? 0, observedThrough)
                 next.sequenceWatermarks = watermarks
             }
         }

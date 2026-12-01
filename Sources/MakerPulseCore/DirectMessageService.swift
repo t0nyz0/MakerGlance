@@ -30,7 +30,7 @@ public enum DirectMessageServiceError: LocalizedError, Sendable, Equatable {
 
 /// MakerWorld's deployed OpenIM protocol v0.0.14 read operations. These JSON
 /// POSTs query metadata/history; no send, read-marking, preference or WS APIs
-/// are used. Full batches are returned before the caller can commit a baseline.
+/// are used. Each batch contains only fully checked sequence ranges.
 public actor DirectMessageService {
     private let transport: any HTTPTransport
     private let minimumInterval: TimeInterval
@@ -102,18 +102,22 @@ public actor DirectMessageService {
                 // A nonzero conversation maximum is a per-user history ceiling.
                 // Honor it while consuming the global watermark to avoid replay
                 // if an old, previously hidden range becomes visible later.
-                let end = conversation.maximumSequence > 0 ? min(sequence.maximum, conversation.maximumSequence) : sequence.maximum
+                let visibleEnd = conversation.maximumSequence > 0 ? min(sequence.maximum, conversation.maximumSequence) : sequence.maximum
                 let observed = previous ?? sequence.read
-                if observed < end {
+                var observedThrough: Int64?
+                if observed < visibleEnd {
                     var begin = max(1, max(conversation.minimumSequence, observed + 1))
-                    if begin <= end, end - begin + 1 > Self.maximumSequencesPerRefresh - requestedSequences {
-                        throw DirectMessageServiceError.incomplete
+                    var end = visibleEnd
+                    if begin <= visibleEnd {
+                        let remaining = Self.maximumSequencesPerRefresh - requestedSequences
+                        let count = min(remaining, visibleEnd - begin + 1)
+                        end = begin + (count - 1)
+                        if end < visibleEnd { observedThrough = end }
                     }
                     var seenSequences = Set<Int64>()
                     while begin <= end {
                         try Task.checkCancellation()
                         let count = min(Int64(100), end - begin + 1)
-                        guard count <= Self.maximumSequencesPerRefresh - requestedSequences else { throw DirectMessageServiceError.incomplete }
                         requestedSequences += count
                         let chunkEnd = begin + (count - 1)
                         let pullData = try await read(path: "/msg/pull_msg_by_seq", session: session,
@@ -136,7 +140,8 @@ public actor DirectMessageService {
                 }
                 result.append(DirectMessageConversation(conversationID: conversation.id, unreadCount: Int(unread),
                     receiveOption: conversation.receiveOption, latestMessage: messages.max { ($0.sequence ?? 0) < ($1.sequence ?? 0) },
-                    messages: messages, maximumSequence: sequence.maximum, readSequence: sequence.read))
+                    messages: messages, maximumSequence: sequence.maximum, readSequence: sequence.read,
+                    observedThroughSequence: observedThrough))
             }
             try Task.checkCancellation()
             return try DirectMessageBatch(conversations: result, conversationTotal: result.count, unreadTotal: unreadTotal)
@@ -160,6 +165,7 @@ public actor DirectMessageService {
         let slot = max(nextRequest, Date())
         nextRequest = slot.addingTimeInterval(minimumInterval)
         if slot > Date() { try await Task.sleep(for: .seconds(slot.timeIntervalSinceNow)) }
+        try Task.checkCancellation()
         let response = try await transport.send(request)
         try Task.checkCancellation()
         if response.status == 401 || response.status == 403 { throw DirectMessageServiceError.authentication }

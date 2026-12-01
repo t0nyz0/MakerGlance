@@ -3,9 +3,14 @@ import XCTest
 
 private actor CreatorTransport: HTTPTransport {
     var requests: [URLRequest] = []
+    let dailyRows: String
+    init(dailyRows: String = #"[{"intervalVal":"2026-10-20","follower":2,"download":4}]"#) {
+        self.dailyRows = dailyRows
+    }
+
     func send(_ request: URLRequest) async throws -> HTTPResult {
         requests.append(request)
-        let body = request.url?.host == "makerworld.com" ? #"<html><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"statisticalData":{"dateList":[{"intervalVal":"2026-10-20","follower":2,"download":4}]}}}}</script></html>"# : #"{"modelList":[{"designId":7,"title":"Example","download":4}]}"#
+        let body = request.url?.host == "makerworld.com" ? #"<html><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"statisticalData":{"dateList":\#(dailyRows)}}}}</script></html>"# : #"{"modelList":[{"designId":7,"title":"Example","download":4}]}"#
         return HTTPResult(data: Data(body.utf8), status: 200)
     }
 }
@@ -36,6 +41,66 @@ final class CreatorReportTests: XCTestCase {
         let days = try CreatorHistoryParser.history(data, period: period)
         XCTAssertEqual(days.count, 2); XCTAssertEqual(days[0].metrics[.followers], 2)
         XCTAssertNil(days[1].metrics[.followers]); XCTAssertEqual(days[1].metrics[.downloads], 3)
+    }
+    func testDailyHistoryKeepsVerifiedZeroWhenOtherRowsHaveNoUsableMetrics() throws {
+        let period = CreatorPeriod(days: 2, now: now)
+        let data = Data(#"{"pageProps":{"statisticalData":{"dateList":[{"intervalVal":"2026-10-19","download":true},{"intervalVal":"2026-10-20"},{"intervalVal":"2026-10-20","download":0}]}}}"#.utf8)
+        let days = try CreatorHistoryParser.history(data, period: period)
+        XCTAssertEqual(days, [CreatorDaily(date: period.end, metrics: [.downloads: 0])])
+    }
+
+    func testDailyHistoryDistinguishesEmptyListFromDateRowsWithoutUsablePeriodMetrics() throws {
+        let period = CreatorPeriod(days: 2, now: now)
+        let empty = Data(#"{"pageProps":{"statisticalData":{"dateList":[]}}}"#.utf8)
+        XCTAssertEqual(try CreatorHistoryParser.history(empty, period: period), [])
+        let wrongPeriod = Data(#"{"pageProps":{"statisticalData":{"dateList":[{"intervalVal":"2026-10-18","download":4}]}}}"#.utf8)
+        XCTAssertThrowsError(try CreatorHistoryParser.history(wrongPeriod, period: period))
+        let unknownMetric = Data(#"{"pageProps":{"statisticalData":{"dateList":[{"intervalVal":"2026-10-20","downloadTotal":9}]}}}"#.utf8)
+        XCTAssertThrowsError(try CreatorHistoryParser.history(unknownMetric, period: period))
+    }
+    func testDailyHistoryCoalescesCompatibleRowsButRejectsConflictingValues() throws {
+        let period = CreatorPeriod(days: 2, now: now)
+        let compatible = Data(#"{"pageProps":{"statisticalData":{"dateList":[{"intervalVal":"2026-10-20","like":2},{"intervalVal":"2026-10-20","like":2,"download":5}]}}}"#.utf8)
+        let days = try CreatorHistoryParser.history(compatible, period: period)
+        XCTAssertEqual(days.count, 1)
+        XCTAssertEqual(days[0].metrics, [.likes: 2, .downloads: 5])
+
+        let conflicting = Data(#"{"pageProps":{"statisticalData":{"dateList":[{"intervalVal":"2026-10-20","like":2},{"intervalVal":"2026-10-20","like":7}]}}}"#.utf8)
+        XCTAssertThrowsError(try CreatorHistoryParser.history(conflicting, period: period)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("same UTC day"))
+        }
+    }
+    func testFailedDailyRefreshKeepsOnlyMatchingSavedHistoryAlongsideTheNewTable() async throws {
+        let period = CreatorPeriod(days: 2, now: now)
+        var saved = CreatorReport(scope: .models, period: period, fetchedAt: now.addingTimeInterval(-86400), rows: [])
+        saved.history = [CreatorDaily(date: period.end, metrics: [.downloads: 4])]
+        saved.historyStatus = "Verified daily Creator Center data · UTC+0."
+        let transport = CreatorTransport(dailyRows: #"[{"intervalVal":"2026-10-20"}]"#)
+        let client = MakerWorldAPI(transport: transport, minimumInterval: 0)
+        await client.useSession("unit-test-session")
+        var fresh = try await client.creatorReport(scope: .models, period: period)
+        XCTAssertNil(fresh.history)
+        let status = try XCTUnwrap(fresh.historyStatus)
+        XCTAssertTrue(status.contains("Daily web report unavailable"))
+        let merged = fresh.preservingDailyHistory(from: saved)
+        XCTAssertEqual(merged.fetchedAt, fresh.fetchedAt)
+        XCTAssertEqual(merged.rows, fresh.rows)
+        XCTAssertEqual(merged.rows.first?.metrics[.downloads], 4)
+        XCTAssertEqual(merged.history, saved.history)
+        XCTAssertEqual(merged.historyStatus, status + " Showing the previously saved daily history for this period.")
+
+        var otherScope = saved
+        otherScope.scope = .profiles
+        XCTAssertEqual(fresh.preservingDailyHistory(from: otherScope), fresh)
+        var otherPeriod = saved
+        otherPeriod.period = CreatorPeriod(days: 1, now: now)
+        XCTAssertEqual(fresh.preservingDailyHistory(from: otherPeriod), fresh)
+        var emptySaved = saved
+        emptySaved.history = [CreatorDaily(date: period.end, metrics: [:])]
+        XCTAssertEqual(fresh.preservingDailyHistory(from: emptySaved), fresh)
+
+        fresh.history = []
+        XCTAssertEqual(fresh.preservingDailyHistory(from: saved), fresh)
     }
     func testLoginRedirectIsNeverAnEmptySuccessfulReport() throws {
         XCTAssertThrowsError(try CreatorHistoryParser.history(Data(#"{"pageProps":{"__N_REDIRECT":"/login","__N_REDIRECT_STATUS":307}}"#.utf8), period: CreatorPeriod(now: now)))

@@ -9,10 +9,12 @@ import MakerPulseCore
     private weak var notificationModel: AppModel?
     private var pendingNotificationIdentifiers: [String] = []
     func applicationWillFinishLaunching(_ notification: Notification) {
+        Self.current = self
+        let arguments = CommandLine.arguments
+        guard !arguments.contains("--qa-library"), !arguments.contains("--demo") else { return }
         UNUserNotificationCenter.current().delegate = self
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Self.current = self
         NSApp.setActivationPolicy(CommandLine.arguments.contains("--qa-library") || CommandLine.arguments.contains("--demo-capture") ? .accessory : .regular)
         NSApp.applicationIconImage = AppGlyph.applicationIcon
         NSApp.dockTile.display()

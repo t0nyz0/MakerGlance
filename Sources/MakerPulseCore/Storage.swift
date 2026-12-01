@@ -35,33 +35,53 @@ public actor Storage {
         }
     }
     public func load() throws -> LibraryState {
-        let statement = try prepare("SELECT payload FROM state WHERE id=1")
-        defer { sqlite3_finalize(statement) }
-        guard sqlite3_step(statement) == SQLITE_ROW else { return LibraryState() }
-        var state = try decoder.decode(LibraryState.self, from: blob(statement, column: 0))
-        if state.schema == 1 { try migrateDesignCounts(&state) }
+        guard let state = try readSavedState() else { return LibraryState() }
+        if state.schema == 1 { return try migrateDesignCounts() }
         guard state.schema == 2 else { throw PulseError.database("This library was created by a newer MakerGlance version") }
         return state
     }
 
-    private func migrateDesignCounts(_ state: inout LibraryState) throws {
-        // v1 used the separate top-level API downloadCount. Preserve that raw
-        // observation, but never chart it as MakerWorld's design-download total.
-        if let count = state.profile?.counts.downloads {
-            state.profile?.counts.apiDownloads = count; state.profile?.counts.downloads = nil
-        }
-        state.highWater = state.highWater.filter { !($0.key.hasPrefix("profile:") && $0.key.hasSuffix(":downloads")) }
-        state.schema = 2
-        let select = try prepare("SELECT time,payload FROM samples WHERE entity='profile'")
-        var rows: [(Double, Counts)] = []
-        while sqlite3_step(select) == SQLITE_ROW {
-            var counts = try decoder.decode(Counts.self, from: blob(select, column: 1))
-            counts.apiDownloads = counts.downloads; counts.downloads = nil
-            rows.append((sqlite3_column_double(select, 0), counts))
-        }
-        sqlite3_finalize(select)
+    private func readSavedState() throws -> LibraryState? {
+        let statement = try prepare("SELECT payload FROM state WHERE id=1")
+        defer { sqlite3_finalize(statement) }
+        let result = sqlite3_step(statement)
+        if result == SQLITE_DONE { return nil }
+        guard result == SQLITE_ROW else { throw error() }
+        return try decoder.decode(LibraryState.self, from: blob(statement, column: 0))
+    }
+
+    private func migrateDesignCounts() throws -> LibraryState {
         try execute("BEGIN IMMEDIATE")
         do {
+            guard var state = try readSavedState(), [1, 2].contains(state.schema) else {
+                throw PulseError.database("The library changed while preparing its migration")
+            }
+            if state.schema == 2 {
+                try execute("COMMIT")
+                return state
+            }
+            // v1 used the separate top-level API downloadCount. Keep the
+            // observation without charting it as a design-download total.
+            if let count = state.profile?.counts.downloads {
+                state.profile?.counts.apiDownloads = count
+                state.profile?.counts.downloads = nil
+            }
+            state.highWater = state.highWater.filter { !($0.key.hasPrefix("profile:") && $0.key.hasSuffix(":downloads")) }
+            state.schema = 2
+            var rows: [(Double, Counts)] = []
+            do {
+                let select = try prepare("SELECT time,payload FROM samples WHERE entity='profile'")
+                defer { sqlite3_finalize(select) }
+                while true {
+                    let result = sqlite3_step(select)
+                    if result == SQLITE_DONE { break }
+                    guard result == SQLITE_ROW else { throw error() }
+                    var counts = try decoder.decode(Counts.self, from: blob(select, column: 1))
+                    counts.apiDownloads = counts.downloads
+                    counts.downloads = nil
+                    rows.append((sqlite3_column_double(select, 0), counts))
+                }
+            }
             try execute("DELETE FROM daily_baselines WHERE entity='profile' AND metric='downloads'")
             for (time, counts) in rows {
                 let update = try prepare("UPDATE samples SET payload=? WHERE entity='profile' AND time=?")
@@ -74,21 +94,23 @@ public actor Storage {
             try bind(try encoder.encode(state), to: update, index: 1)
             guard sqlite3_step(update) == SQLITE_DONE else { throw error() }
             try execute("COMMIT")
+            return state
         } catch { try? execute("ROLLBACK"); throw error }
     }
 
     public func commit(_ state: LibraryState, samples: [String: Sample] = [:], balance: BalanceSample? = nil) throws {
+        guard state.schema == 2 else { throw PulseError.database("Cannot save an unsupported library format") }
         try execute("BEGIN IMMEDIATE")
         do {
             var retained = state
-            do {
-                let previous = try prepare("SELECT payload FROM state WHERE id=1")
-                defer { sqlite3_finalize(previous) }
-                let result = sqlite3_step(previous)
-                if result == SQLITE_ROW {
-                    let saved = try decoder.decode(LibraryState.self, from: blob(previous, column: 0))
-                    try DirectMessageObservation.preserve(from: saved, in: &retained)
-                } else if result != SQLITE_DONE { throw error() }
+            if let saved = try readSavedState() {
+                guard saved.schema == 2 else {
+                    throw PulseError.database("Cannot overwrite a library with a different format")
+                }
+                let owner = saved.preferences.userID.isEmpty ? saved.profile?.id ?? "" : saved.preferences.userID
+                let incomingOwner = state.preferences.userID.isEmpty ? state.profile?.id ?? "" : state.preferences.userID
+                guard owner.isEmpty || owner == incomingOwner else { throw PulseError.accountMismatch }
+                try DirectMessageObservation.preserve(from: saved, in: &retained)
             }
             let statement = try prepare("INSERT OR REPLACE INTO state(id,payload) VALUES(1,?)")
             defer { sqlite3_finalize(statement) }
@@ -163,6 +185,14 @@ public actor Storage {
         return output.reversed()
     }
 
+    public func balanceChartHistory(since: Date = .distantPast, limit: Int = 2000) throws -> [BalanceSample] {
+        let rows = try chartSamples(table: "balance_samples", entity: nil, since: since, limit: limit,
+                                    fields: RewardMetric.allCases.map(\.rawValue), retainRecent: 1000, splitCurrencies: true)
+        return try rows.map { date, payload in
+            BalanceSample(date: date, balance: try decoder.decode(RewardBalance.self, from: payload))
+        }
+    }
+
     public func latestMetricObservations(entity: String, before: Date = Date()) throws -> [Metric: MetricObservation] {
         var output: [Metric: MetricObservation] = [:]
         for metric in ModelActivity.metrics {
@@ -198,28 +228,105 @@ public actor Storage {
     }
 
     public func history(entity: String, since: Date = .distantPast, limit: Int = 500) throws -> [Sample] {
-        // Bucket the full requested interval instead of truncating old history.
-        // SQLite's MAX(time) selects the payload from the latest row in each bin.
-        let bounds = try prepare("SELECT MIN(time),MAX(time) FROM samples WHERE entity=? AND time>=?")
+        let rows = try chartSamples(table: "samples", entity: entity, since: since, limit: limit,
+                                    fields: Metric.allCases.map(\.rawValue) + ["apiDownloads"])
+        return try rows.map { date, payload in
+            Sample(date: date, counts: try decoder.decode(Counts.self, from: payload))
+        }
+    }
+
+    // Choose real timestamps for each field within a time bucket. A newer
+    // partial response must not replace the only sample of another metric.
+    private func chartSamples(table: String, entity: String?, since: Date, limit: Int, fields: [String],
+                              retainRecent: Int = 0, splitCurrencies: Bool = false) throws -> [(Date, Data)] {
+        let filter = "time >= ?1" + (entity == nil ? "" : " AND entity = ?2")
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        func bindFilter(_ statement: OpaquePointer) {
+            sqlite3_bind_double(statement, 1, since.timeIntervalSince1970)
+            if let entity { sqlite3_bind_text(statement, 2, entity, -1, transient) }
+        }
+        let bounds = try prepare("SELECT MIN(time), MAX(time), COUNT(*) FROM \(table) WHERE \(filter)")
         defer { sqlite3_finalize(bounds) }
-        sqlite3_bind_text(bounds, 1, entity, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-        sqlite3_bind_double(bounds, 2, since.timeIntervalSince1970)
+        bindFilter(bounds)
         guard sqlite3_step(bounds) == SQLITE_ROW else { throw error() }
-        let interval = max(1, sqlite3_column_double(bounds, 1) - sqlite3_column_double(bounds, 0))
-        let bucket = max(1, interval / Double(max(1, limit)))
-        let s = try prepare("SELECT MAX(time),payload FROM samples WHERE entity=? AND time>=? GROUP BY CAST(time / \(bucket) AS INTEGER) ORDER BY MAX(time) ASC")
+        let count = sqlite3_column_int64(bounds, 2)
+        let limit = max(1, limit)
+        let sql: String
+        let interval = sqlite3_column_double(bounds, 1) - sqlite3_column_double(bounds, 0)
+        let bucket = max(1, interval / Double(limit))
+        if count <= Int64(limit) {
+            sql = "SELECT time, payload FROM \(table) WHERE \(filter) ORDER BY time"
+        } else if entity?.hasPrefix("model:") == true {
+            sql = modelChartQuery(bucket: bucket)
+        } else {
+            let json = "CAST(payload AS TEXT)"
+            let boundaries = fields.enumerated().flatMap { i, field -> [(String, String)] in
+                let present = "CASE WHEN json_type(\(json), '$.\(field)') IN ('integer', 'real') THEN time END"
+                return [("first_\(i)", "MIN(\(present))"), ("last_\(i)", "MAX(\(present))")]
+            } + [("last_observation", "MAX(time)")]
+            let boundaryColumns = boundaries.map { name, expression in "\(expression) AS \(name)" }.joined(separator: ", ")
+            let currencyGroups = splitCurrencies
+                ? ", COALESCE(json_extract(\(json), '$.estimateCurrency'), json_extract(\(json), '$.currency')), COALESCE(json_extract(\(json), '$.walletCurrency'), json_extract(\(json), '$.currency'))"
+                : ""
+            var chosen = boundaries.map { name, _ in "SELECT \(name) FROM buckets" }
+            if retainRecent > 0 { chosen.append("SELECT time FROM (SELECT time FROM \(table) WHERE \(filter) ORDER BY time DESC LIMIT \(retainRecent))") }
+            sql = """
+                WITH buckets AS (
+                    SELECT \(boundaryColumns) FROM \(table) WHERE \(filter)
+                    GROUP BY CAST(time / \(bucket) AS INTEGER)\(currencyGroups)
+                ), chosen(time) AS (\(chosen.joined(separator: " UNION ")))
+                SELECT time, payload FROM \(table)
+                WHERE \(filter) AND time IN (SELECT time FROM chosen) ORDER BY time
+                """
+        }
+        let s = try prepare(sql)
         defer { sqlite3_finalize(s) }
-        sqlite3_bind_text(s, 1, entity, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-        sqlite3_bind_double(s, 2, since.timeIntervalSince1970)
-        var samples: [Sample] = []
+        bindFilter(s)
+        var samples: [(Date, Data)] = []
         while true {
             let status = sqlite3_step(s)
             if status == SQLITE_DONE { break }
             guard status == SQLITE_ROW else { throw error() }
-            samples.append(Sample(date: Date(timeIntervalSince1970: sqlite3_column_double(s, 0)), counts: try decoder.decode(Counts.self, from: blob(s, column: 1))))
+            samples.append((Date(timeIntervalSince1970: sqlite3_column_double(s, 0)), blob(s, column: 1)))
         }
         return samples
     }
+
+    private func modelChartQuery(bucket: Double) -> String {
+        // Model feeds only record these five metrics. Check both edge rows
+        // first, and use the entity/time index for any missing observations.
+        func hasValue(_ field: Metric, in payload: String) -> String {
+            "json_type(CAST(\(payload) AS TEXT), '$.\(field.rawValue)') IN ('integer', 'real')"
+        }
+        let fields = ModelActivity.metrics
+        let firstHasValue = fields.map { hasValue($0, in: "first_payload") }.joined(separator: " OR ")
+        var chosen = ["SELECT last_time FROM edges", "SELECT first_time FROM edges WHERE \(firstHasValue)"]
+        for field in fields {
+            for (payload, order) in [("first_payload", "ASC"), ("last_payload", "DESC")] {
+                chosen.append("""
+                    SELECT (
+                        SELECT time FROM samples WHERE entity = ?2 AND time BETWEEN first_time AND last_time
+                        AND \(hasValue(field, in: "payload")) ORDER BY time \(order) LIMIT 1
+                    ) FROM edges WHERE first_time < last_time AND COALESCE(\(hasValue(field, in: payload)), 0) = 0
+                    """)
+            }
+        }
+        return """
+            WITH buckets AS (
+                SELECT MIN(time) AS first_time, MAX(time) AS last_time
+                FROM samples WHERE time >= ?1 AND entity = ?2
+                GROUP BY CAST(time / \(bucket) AS INTEGER)
+            ), edges AS MATERIALIZED (
+                SELECT first_time, last_time, first_sample.payload AS first_payload, last_sample.payload AS last_payload
+                FROM buckets
+                JOIN samples AS first_sample ON first_sample.entity = ?2 AND first_sample.time = first_time
+                JOIN samples AS last_sample ON last_sample.entity = ?2 AND last_sample.time = last_time
+            ), chosen(time) AS (\(chosen.joined(separator: " UNION ")))
+            SELECT time, payload FROM samples
+            WHERE time >= ?1 AND entity = ?2 AND time IN (SELECT time FROM chosen) ORDER BY time
+            """
+    }
+
     private func prepare(_ sql: String) throws -> OpaquePointer {
         var s: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &s, nil) == SQLITE_OK, let s else { throw error() }

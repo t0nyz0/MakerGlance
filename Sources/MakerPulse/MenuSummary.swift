@@ -55,11 +55,13 @@ struct MenuSummary: View {
                     HStack { Text("Recent activity").appFont(.headline); Spacer(); Button("Open inbox") { model.showMain(.activity) }.appFont(size: 12) }
                     if model.state.activity.isEmpty { Text("Your initial import stays quiet. New activity will appear here.").appFont(size: 12).foregroundStyle(Palette.secondaryText) }
                     ForEach(model.state.activity) { item in
-                        if ActivityLinks.followerProfile(for: item, followers: model.state.followers) != nil {
-                            ActivityRow(activity: item, compact: true)
-                        } else {
-                            Button { model.showMain(item.modelID == nil ? .activity : .models, modelID: item.modelID) } label: { ActivityRow(activity: item, compact: true) }.buttonStyle(.plain).help("Open update details")
-                        }
+                        Group {
+                            if ActivityLinks.followerProfile(for: item, followers: model.state.followers) != nil {
+                                ActivityRow(activity: item, compact: true)
+                            } else {
+                                Button { model.showMain(item.modelID == nil ? .activity : .models, modelID: item.modelID) } label: { ActivityRow(activity: item, compact: true) }.buttonStyle(.plain).help("Open update details")
+                            }
+                        }.accessibilityIdentifier("tray-activity-\(item.id)")
                     }
                 }.padding(18)
             }.frame(height: 370)

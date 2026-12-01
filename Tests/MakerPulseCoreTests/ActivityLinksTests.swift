@@ -25,6 +25,96 @@ final class ActivityLinksTests: XCTestCase {
         XCTAssertEqual(ActivityLinks.followerProfile(for: event, followers: [])?.absoluteString, "https://makerworld.com/en/@samplemaker")
     }
 
+    func testMissingAndAmbiguousLegacyHandlesDoNotBecomeProfileLinks() throws {
+        let missing = try XCTUnwrap(APIParser.followers(Data(#"{"hits":[{"uid":42,"name":"Example Name"}]}"#.utf8)).items.first)
+        XCTAssertNil(missing.profileHandle)
+        let legacyData = Data(#"{"id":"42","name":"Example Name","handle":"Example Name","baseline":true,"isFollowing":true}"#.utf8)
+        let legacy = try JSONDecoder().decode(Follower.self, from: legacyData)
+        XCTAssertNil(legacy.profileHandle)
+        let event = Activity(id: "followers:42", date: Date(), title: "New follower", detail: "@Example Name", symbol: "person",
+            presentation: ActivityPresentation(actorID: "42", actorName: "Example Name", actorHandle: "Example Name"))
+        for followers in [[], [legacy], [missing]] {
+            XCTAssertEqual(ActivityLinks.notificationDestination(for: event.id, activities: [event], followers: followers), .followers)
+        }
+
+        let explicit = try XCTUnwrap(APIParser.followers(Data(#"{"hits":[{"uid":42,"name":"samplemaker","handle":"samplemaker"}]}"#.utf8)).items.first)
+        XCTAssertEqual(explicit.profileHandle, "samplemaker")
+        XCTAssertEqual(ActivityLinks.followerProfile(for: event, followers: [explicit])?.absoluteString, "https://makerworld.com/en/@samplemaker")
+    }
+
+    func testFollowerLinkSurvivesOmittedHandleAndUsesLaterExplicitRename() throws {
+        var state = LibraryState()
+        let started = Date()
+        _ = Analytics.ingestFollowers([], into: &state, at: started)
+        let explicit = try APIParser.followers(Data(#"{"hits":[{"uid":42,"name":"maker","handle":"maker"}]}"#.utf8)).items
+        let observedAt = started.addingTimeInterval(60)
+        let activity = try XCTUnwrap(Analytics.ingestFollowers(explicit, into: &state, at: observedAt).first)
+        let originalURL = try XCTUnwrap(ActivityLinks.makerProfile(handle: "maker"))
+        XCTAssertEqual(ActivityLinks.followerProfile(for: activity, followers: state.followers), originalURL)
+
+        let missing = try APIParser.followers(Data(#"{"hits":[{"uid":42,"name":"Updated name"}]}"#.utf8)).items
+        XCTAssertTrue(Analytics.ingestFollowers(missing, into: &state, at: started.addingTimeInterval(120)).isEmpty)
+        let saved = try XCTUnwrap(state.followers.first)
+        XCTAssertEqual(saved.name, "Updated name")
+        XCTAssertEqual(saved.firstObservedAt, observedAt)
+        XCTAssertEqual(saved.handleVerified, true)
+        XCTAssertEqual(ActivityLinks.followerProfile(for: activity, followers: state.followers), originalURL)
+        XCTAssertEqual(ActivityLinks.notificationDestination(for: activity.id, activities: [], followers: state.followers), .profile(originalURL))
+
+        let renamed = try APIParser.followers(Data(#"{"hits":[{"uid":42,"name":"Updated name","handle":"newmaker"}]}"#.utf8)).items
+        XCTAssertTrue(Analytics.ingestFollowers(renamed, into: &state, at: started.addingTimeInterval(180)).isEmpty)
+        XCTAssertEqual(ActivityLinks.followerProfile(for: activity, followers: state.followers)?.absoluteString, "https://makerworld.com/en/@newmaker")
+    }
+
+    func testMissingHandleDoesNotPromoteAmbiguousLegacyFollowerByChangingItsDisplayName() throws {
+        var state = LibraryState()
+        state.followersImported = true
+        let legacyData = Data(#"{"id":"42","name":"original","handle":"original","baseline":true,"isFollowing":true}"#.utf8)
+        state.followers = [try JSONDecoder().decode(Follower.self, from: legacyData)]
+
+        let missing = try APIParser.followers(Data(#"{"hits":[{"uid":42,"name":"Updated name"}]}"#.utf8)).items
+        XCTAssertTrue(Analytics.ingestFollowers(missing, into: &state, at: Date()).isEmpty)
+        let saved = try XCTUnwrap(state.followers.first)
+        XCTAssertEqual(saved.name, "Updated name")
+        XCTAssertNil(saved.profileHandle)
+    }
+
+    func testLegacyFollowerKeepsKnownHandleAcrossSparsePollAndLibraryReopen() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("test.sqlite")
+        let storage = try Storage(url: url)
+        // A 3.9.9 follower record has no handle verification field.
+        let legacy = Data(#"{"id":"42","name":"Original display name","handle":"legacy-maker","firstObservedAt":0,"baseline":false,"isFollowing":true}"#.utf8)
+        let activity = Activity(id: "followers:42", date: Date(), title: "New follower", detail: "", symbol: "person")
+        var fixture = LibraryState()
+        fixture.followersImported = true
+        fixture.followers = [try JSONDecoder().decode(Follower.self, from: legacy)]
+        fixture.activity = [activity]
+        try await storage.commit(fixture)
+
+        var library = try await storage.load()
+        let originalURL = try XCTUnwrap(ActivityLinks.followerProfile(for: activity, followers: library.followers))
+        XCTAssertEqual(originalURL.absoluteString, "https://makerworld.com/en/@legacy-maker")
+        let omitted = try APIParser.followers(Data(#"{"hits":[{"uid":42,"name":"legacy-maker"}]}"#.utf8)).items
+        XCTAssertTrue(Analytics.ingestFollowers(omitted, into: &library, at: Date()).isEmpty)
+        try await storage.commit(library)
+
+        let reopened = try Storage(url: url)
+        var restored = try await reopened.load()
+        let follower = try XCTUnwrap(restored.followers.first)
+        XCTAssertEqual(follower.name, "legacy-maker")
+        XCTAssertEqual(follower.firstObservedAt, Date(timeIntervalSinceReferenceDate: 0))
+        XCTAssertNil(follower.handleVerified)
+        XCTAssertEqual(ActivityLinks.followerProfile(for: activity, followers: restored.followers), originalURL)
+        XCTAssertEqual(ActivityLinks.notificationDestination(for: activity.id, activities: [], followers: restored.followers), .profile(originalURL))
+
+        let renamed = try APIParser.followers(Data(#"{"hits":[{"uid":42,"name":"legacy-maker","handle":"new-maker"}]}"#.utf8)).items
+        XCTAssertTrue(Analytics.ingestFollowers(renamed, into: &restored, at: Date()).isEmpty)
+        XCTAssertEqual(restored.followers.first?.handleVerified, true)
+        XCTAssertEqual(ActivityLinks.followerProfile(for: activity, followers: restored.followers)?.absoluteString, "https://makerworld.com/en/@new-maker")
+    }
+
     func testGroupedUpdatesMilestonesAndUnknownIdentitiesDoNotChooseAnUnrelatedProfile() {
         let follower = Follower(id: "42", name: "Maker", handle: "maker")
         for id in ["followers:42,43", "followers:", "profile:1:followers:milestone:1000"] {

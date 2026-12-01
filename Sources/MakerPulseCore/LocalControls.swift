@@ -19,6 +19,8 @@ public enum LocalControls {
         if observation.preferences != current.preferences { observation.preferences = current.preferences; changed = true }
         for (id, rule) in current.watches where observation.watches[id] != rule { observation.watches[id] = rule; changed = true }
         if let preferences = current.account?.preferences, observation.account != nil, observation.account?.preferences != preferences {
+            let disabled = (observation.account?.preferences.eventNotifications ?? []).subtracting(preferences.eventNotifications)
+            removeRemoteActivities(for: disabled, in: &observation)
             observation.account?.preferences = preferences; changed = true
         }
         let dismissed = (observation.dismissedActivityIDs ?? []).union(current.dismissedActivityIDs ?? [])
@@ -35,5 +37,20 @@ public enum LocalControls {
             observation.printHistory = history; changed = true
         }
         return changed
+    }
+
+    @discardableResult public static func removeRemoteActivities(for kinds: Set<EventKind>, in state: inout LibraryState) -> Set<String> {
+        guard !kinds.isEmpty else { return [] }
+        let knownKinds = Dictionary((state.account?.events ?? []).map { ($0.id, $0.kind) }, uniquingKeysWith: { first, _ in first })
+        let ids = Set(state.activity.compactMap { activity -> String? in
+            guard activity.id.hasPrefix("remote:"),
+                  let kind = activity.presentation?.kind ?? knownKinds[String(activity.id.dropFirst("remote:".count))],
+                  kinds.contains(kind) else { return nil }
+            return activity.id
+        })
+        guard !ids.isEmpty else { return [] }
+        state.dismissedActivityIDs = (state.dismissedActivityIDs ?? []).union(ids)
+        state.activity.removeAll { ids.contains($0.id) }
+        return ids
     }
 }

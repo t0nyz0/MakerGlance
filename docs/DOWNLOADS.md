@@ -1,6 +1,8 @@
 # MakerGlance downloads
 
-Download the Apple Silicon ZIP or DMG from [GitHub Releases](https://github.com/t0nyz0/MakerGlance/releases/latest). Version 3.9.9, build 37 adds the full activity list to the menu bar, marks existing notifications read when opened, and shows more metric changes on model cards. [3.9.9 release notes](RELEASE_NOTES_3.9.9.md).
+Download the Apple Silicon ZIP or DMG and read the release notes on [GitHub Releases](https://github.com/t0nyz0/MakerGlance/releases/latest).
+
+Version 3.9.10, build 38 improves library recovery, account setup and notification handling during refreshes. It resumes long direct-message catch-up jobs, keeps verified follower profile links when later responses omit handles, and preserves known chart and print history details when a refresh returns incomplete data.
 
 The build targets **Apple Silicon (arm64), macOS 14 or later**. Intel is not included. Testing used Apple Silicon on the current macOS; the oldest target has not been exercised.
 
@@ -12,7 +14,7 @@ A ZIP contains MakerGlance.app. A DMG contains the same app, an Applications sho
 
 ## Check the download
 
-Compare the downloaded ZIP/DMG with the SHA-256 values in the release's SHA256SUMS.txt. BUILD.json records version, build, architecture, source commit and signing status. These checks detect corruption or mismatched assets; local ad-hoc signing does not establish a verified developer identity.
+Compare the downloaded ZIP/DMG with the SHA-256 values in the release's SHA256SUMS.txt. BUILD.json records the version, build, architecture, source commit and tree, executable SHA-256, and signing status. These checks detect corruption or mismatched assets. Local ad-hoc signing does not establish a verified developer identity.
 
 GitHub **Releases** is the distribution location for the native app. GitHub Packages is not a suitable native .app/DMG package ecosystem for this project, so no unrelated package/container is created.
 
@@ -22,4 +24,4 @@ Choose your own creator profile. Private My Prints requires your existing author
 
 Regular/exclusive points and cash fields stay distinct. Local notifications require macOS permission and the app running; this is polling, not server push. Undocumented services may change. This independent app is not affiliated with or endorsed by Bambu Lab or MakerWorld.
 
-Direct messages require a separate explicit connection in Settings after connecting the existing Bambu session. Connecting may sign another MakerWorld chat client out. Message bodies and sender names are not saved or included in alerts. The first sync stays quiet. Expired chat connections require an explicit reconnect. [Direct-message behavior and limits](https://github.com/t0nyz0/MakerGlance/blob/v3.9.6/docs/DIRECT_MESSAGES.md).
+Direct messages require a separate connection in Settings after connecting your Bambu session. Connecting may sign another MakerWorld chat client out. Alerts contain no message bodies or sender names. The first scan and any remaining catch-up passes for that initial history stay quiet. You can remove an expired chat credential in Settings or explicitly reconnect. [Direct-message behavior and limits](https://github.com/t0nyz0/MakerGlance/blob/main/docs/DIRECT_MESSAGES.md).

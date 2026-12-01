@@ -33,6 +33,30 @@ final class PrintHistoryTests: XCTestCase {
         XCTAssertEqual(updated.firstObservedAt,date);XCTAssertEqual(updated.lastObservedAt,date.addingTimeInterval(20));XCTAssertEqual(updated.outcome,.succeeded)
         XCTAssertEqual(h.lastFullSync,date);XCTAssertThrowsError(try h.merge(PrintTaskBatch(jobs:[],cloudTotal:0,complete:true),accountID:"another-account",at:date))
     }
+    func testSparseSameIDResponseRetainsDetailsWithoutReusingMismatchedContext() throws {
+        let original = try PrintTaskParser.page(payload).items[0]
+        var history = PrintHistory(accountID: "sample")
+        let date = Date(timeIntervalSince1970: 100)
+        try history.merge(PrintTaskBatch(jobs: [original], cloudTotal: 1, complete: true), accountID: "sample", at: date)
+
+        let sparse = try PrintTaskParser.page(Data(#"{"hits":[{"id":123}]}"#.utf8)).items
+        let refresh = date.addingTimeInterval(1)
+        try history.merge(PrintTaskBatch(jobs: sparse, cloudTotal: 1, complete: false), accountID: "sample", at: refresh)
+        var expected = original
+        expected.firstObservedAt = date
+        expected.lastObservedAt = refresh
+        expected.inLatestCloudCrawl = true
+        XCTAssertEqual(history.jobs, [expected])
+
+        let changed = try PrintTaskParser.page(Data(#"{"hits":[{"id":123,"status":1,"deviceId":"printer-b","plateIndex":4,"startTime":"2026-10-22T11:00:00Z"}]}"#.utf8)).items
+        try history.merge(PrintTaskBatch(jobs: changed, cloudTotal: 1, complete: false), accountID: "sample", at: refresh.addingTimeInterval(1))
+        let current = try XCTUnwrap(history.jobs.first)
+        XCTAssertEqual(current.outcome, .unfinished)
+        XCTAssertNil(current.endTime)
+        XCTAssertNil(current.deviceName)
+        XCTAssertEqual(current.plateLabel, "Plate 4")
+        XCTAssertEqual(PrintHistoryQuery.select(history.jobs, search: " plate 4 ").map(\.id), ["123"])
+    }
     func testLegacyStateAndLocalHistorySurviveSQLiteRestart() async throws {
         var state=try JSONDecoder().decode(LibraryState.self,from:JSONEncoder().encode(LibraryState()))
         XCTAssertNil(state.printHistory);state.printHistory=PrintHistory(accountID:"sample")

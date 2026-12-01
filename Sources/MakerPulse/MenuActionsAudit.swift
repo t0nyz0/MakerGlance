@@ -89,7 +89,7 @@ import SwiftUI
                             styleMask: [.titled], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
         model.state.activity = Array(updates.prefix(2))
-        let host = NSHostingView(rootView: MenuSummary().environmentObject(model))
+        let host = NSHostingView(rootView: MenuSummary().environmentObject(model).environment(\.accessibilityEnabled, true))
         panel.contentView = host
         defer {
             panel.close()
@@ -100,6 +100,18 @@ import SwiftUI
         func scrollView(in view: NSView) -> NSScrollView? {
             if let scroll = view as? NSScrollView { return scroll }
             return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+        }
+        func collectRowIDs(_ item: NSObject, into result: inout Set<String>, depth: Int = 0) {
+            guard depth < 30 else { return }
+            func read(_ key: String) -> Any? {
+                let selector = NSSelectorFromString(key)
+                return item.responds(to: selector) ? item.perform(selector)?.takeUnretainedValue() : nil
+            }
+            if let identifier = read("accessibilityIdentifier") as? String, identifier.hasPrefix("tray-activity-") {
+                result.insert(identifier)
+            }
+            let children = read("accessibilityChildren") as? [NSObject] ?? (item as? NSView)?.subviews ?? []
+            for child in children { collectRowIDs(child, into: &result, depth: depth + 1) }
         }
         panel.makeKeyAndOrderFront(nil)
         try await Task.sleep(for: .milliseconds(250))
@@ -121,9 +133,20 @@ import SwiftUI
         let hasMoreThanTwoRows = document.bounds.height > twoRowHeight + 100
         let clip = scroll.contentView
         let origin = clip.bounds.origin
-        clip.scroll(to: NSPoint(x: origin.x, y: document.bounds.maxY - clip.bounds.height))
-        scroll.reflectScrolledClipView(clip)
+        var reachableRows = Set<String>()
+        for _ in 0..<20 {
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+            collectRowIDs(host, into: &reachableRows)
+            let step = max(1, clip.bounds.height / 2)
+            let next = min(clip.bounds.origin.y + step, document.bounds.maxY - clip.bounds.height)
+            guard next > clip.bounds.origin.y else { break }
+            clip.scroll(to: NSPoint(x: origin.x, y: next))
+            scroll.reflectScrolledClipView(clip)
+            try await Task.sleep(for: .milliseconds(80))
+        }
         let scrollsThroughUpdates = clip.bounds.origin.y > origin.y
+        let everyRowReachable = reachableRows == Set(updates.map { "tray-activity-\($0.id)" })
         let stored = try await model.auditStoredActivity()
         let allTenRetainedAndRead = model.state.activity.map(\.id) == updates.map(\.id)
             && model.menuStatus.badge == nil && stored.filter { $0.id.hasPrefix("qa-tray-") && $0.isRead }.count == 10
@@ -134,6 +157,7 @@ import SwiftUI
         return ["trayFirstOpenClearsBadge": firstOpenClearsBadge, "closedTrayShowsTenUnread": badgeShowsTen,
                 "trayReopenKeepsTenUpdatesAndMarksThemRead": allTenRetainedAndRead,
                 "trayScrollShowsMoreThanTwoRows": hasMoreThanTwoRows && scrollsThroughUpdates,
+                "trayCanReachAllTenActivityRows": everyRowReachable,
                 "newUpdateRemainsUnreadWhileTrayStaysOpen": model.menuStatus.badge == "1"]
     }
 }

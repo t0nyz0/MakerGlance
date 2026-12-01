@@ -18,6 +18,9 @@ public enum DirectMessageObservation {
             merged.aliases = saved.aliases.merging(incoming.aliases, uniquingKeysWith: { old, new in incoming.lastSync >= saved.lastSync ? new : old })
             merged.conversationWatermarks = saved.conversationWatermarks.merging(incoming.conversationWatermarks, uniquingKeysWith: max)
             merged.sequenceWatermarks = (saved.sequenceWatermarks ?? [:]).merging(incoming.sequenceWatermarks ?? [:], uniquingKeysWith: max)
+            merged.quietInitialSequenceCeilings = saved.quietInitialSequenceCeilings.map {
+                $0.merging(incoming.quietInitialSequenceCeilings ?? [:], uniquingKeysWith: max)
+            } ?? incoming.quietInitialSequenceCeilings
             merged.baselineAt = min(saved.baselineAt, incoming.baselineAt)
             merged.lastSync = max(saved.lastSync, incoming.lastSync)
         }

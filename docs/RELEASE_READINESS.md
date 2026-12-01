@@ -1,14 +1,20 @@
 # Release readiness
 
+## MakerGlance 3.9.10, build 38
+
+This update improves account ownership checks, protects saved library data, and preserves activity when refreshes overlap. It also improves direct-message catch-up, follower links, reward history, Creator Center charts and cloud print history. [Release notes](RELEASE_NOTES_3.9.10.md).
+
+Local validation covers Swift tests and the optimized Apple Silicon build. The ZIP and DMG pass checksum verification, and the app files extracted from each match the signed build. Finder mounting and installation, live menu-bar interaction, Keychain prompts, and launch on macOS 14 or from a quarantined download remain unverified. [Local source validation](LOCAL_VALIDATION.json).
+
 ## MakerGlance 3.9.9, build 37
 
 This update collects the model card pill fix, automatic read status on opening the main window or menu bar panel, and the full scrollable tray activity list. [Release notes](RELEASE_NOTES_3.9.9.md).
 
-All 258 Swift tests and eight repository tool tests passed. The installed Apple Silicon app matches the verified build, and the installer recorded its successful launch. The isolated GUI audit could not start in the build session, so the tray interaction and macOS 14 launch remain unverified. [Local source validation](LOCAL_VALIDATION.json).
+All 258 Swift tests and eight repository tool tests passed. The installed Apple Silicon app matches the verified build, and the installer recorded its successful launch. The isolated GUI audit could not start in the build session, so the tray interaction and macOS 14 launch remain unverified. [3.9.9 source validation](https://github.com/t0nyz0/MakerGlance/blob/v3.9.9/docs/LOCAL_VALIDATION.json).
 
 ## MakerGlance 3.9.6, build 34
 
-This build restores original sidebar styling, bounds Models card hit areas, and adds the Dashboard performance-period menu. The pointer correction and period feature have separate local validation records. [Release notes](RELEASE_NOTES_3.9.6.md), [period definitions](PERFORMANCE_PERIODS.md), and [current source validation](LOCAL_VALIDATION.json).
+This build restores original sidebar styling, bounds Models card hit areas, and adds the Dashboard performance-period menu. The pointer correction and period feature have separate local validation records. [Release notes](RELEASE_NOTES_3.9.6.md), [period definitions](PERFORMANCE_PERIODS.md), and [3.9.6 source validation](https://github.com/t0nyz0/MakerGlance/blob/v3.9.6/docs/LOCAL_VALIDATION.json).
 
 Actual Models filter pointer reliability and the new menu’s native layout, keyboard and VoiceOver behavior remain unverified. The local test evidence covers source, headless regressions and package integrity.
 
@@ -16,7 +22,7 @@ The tested build was installed and reopened. The build manifest records the exac
 
 ## MakerGlance 3.9.5, build 31
 
-Direct-message support is implemented against the verified deployed REST contract, with metadata-only storage and alerts, explicit connection, separate Keychain storage, quiet baselines, sequence deduplication, token-expiry handling and transactional protection against stale saves. See [DM contract](DIRECT_MESSAGES.md), [release notes](RELEASE_NOTES_3.9.5.md) and [current local source validation](LOCAL_VALIDATION.json).
+Direct-message support is implemented against the verified deployed REST contract, with metadata-only storage and alerts, explicit connection, separate Keychain storage, quiet baselines, sequence deduplication, token-expiry handling and transactional protection against stale saves. See [DM contract](DIRECT_MESSAGES.md), [release notes](RELEASE_NOTES_3.9.5.md) and [3.9.5 source validation](https://github.com/t0nyz0/MakerGlance/blob/v3.9.5/docs/LOCAL_VALIDATION.json).
 
 Authorized live checks verified authentication/profile ownership, all three read-only endpoints and unchanged remote read watermarks. Private payloads and credentials are absent from source, fixtures and reports. The published 3.9.5 and 3.9.4 tags and build manifests retain the evidence for those releases.
 
@@ -46,7 +52,7 @@ The application source was verified at commit `7fc5e382e70742b6e76c318bb86b267f5
 - Installed version/build and executable verified; application reopened and the live subscriber description checked through its existing authorized session.
 - Local repair/reingest checks preserve event IDs, read state, dismissals and seen-ID baselines without replaying historical alerts.
 
-See [local source validation](LOCAL_VALIDATION.json), [release notes](RELEASE_NOTES_3.9.4.md) and [verified inbox schemas](INBOX_EVENT_SCHEMAS.md). Local evidence is not a hosted CI result.
+See [3.9.4 source validation](https://github.com/t0nyz0/MakerGlance/blob/v3.9.4/docs/LOCAL_VALIDATION.json), [release notes](RELEASE_NOTES_3.9.4.md) and [verified inbox schemas](INBOX_EVENT_SCHEMAS.md). Local evidence is not a hosted CI result.
 
 ## Distribution limits
 

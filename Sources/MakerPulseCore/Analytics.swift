@@ -57,8 +57,11 @@ public enum Analytics {
         var saved = Dictionary(state.followers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var seen = Set<String>(); var newlyObserved: [Follower] = []
         for var follower in followers where seen.insert(follower.id).inserted {
-            if let old = saved[follower.id] { follower.firstObservedAt = old.firstObservedAt; follower.baseline = old.baseline }
-            else {
+            if let old = saved[follower.id] {
+                follower.retainHandle(from: old)
+                follower.firstObservedAt = old.firstObservedAt
+                follower.baseline = old.baseline
+            } else {
                 follower.baseline = !state.followersImported
                 follower.firstObservedAt = state.followersImported ? date : nil
                 if state.followersImported { newlyObserved.append(follower) }
@@ -70,12 +73,14 @@ public enum Analytics {
         state.followersImported = true; state.lastFollowerSync = date
         guard state.preferences.notifyFollowers, !newlyObserved.isEmpty else { return [] }
         let ids = newlyObserved.map(\.id).sorted().joined(separator: ",")
-        let names = newlyObserved.prefix(3).map { "@\($0.handle)" }.joined(separator: ", ")
+        let names = newlyObserved.prefix(3).map { follower in
+            follower.profileHandle.map { $0.hasPrefix("@") ? $0 : "@\($0)" } ?? follower.name
+        }.joined(separator: ", ")
         let first = newlyObserved.count == 1 ? newlyObserved.first : nil
         return append([Activity(id: "followers:\(ids)", date: date,
             title: newlyObserved.count == 1 ? "New follower" : "\(newlyObserved.count) new followers",
             detail: names + (newlyObserved.count > 3 ? " and more" : ""), symbol: "person.badge.plus",
-            presentation: ActivityPresentation(actorID: first?.id, actorName: first?.name, actorHandle: first?.handle, actorAvatar: first?.avatar, metric: .followers, delta: newlyObserved.count, originalTimestamp: false))], into: &state)
+            presentation: ActivityPresentation(actorID: first?.id, actorName: first?.name, actorHandle: first?.profileHandle, actorAvatar: first?.avatar, metric: .followers, delta: newlyObserved.count, originalTimestamp: false))], into: &state)
     }
 
     private static func append(_ events: [Activity], into state: inout LibraryState) -> [Activity] {
@@ -87,7 +92,7 @@ public enum Analytics {
 }
 
 public enum Pagination {
-    public static func collect<T: Sendable & Identifiable>(limit: Int = 50, maxPages: Int = 500,
+    public static func collect<T: Sendable & Identifiable>(limit: Int = 50, maxPages: Int = 500, confirmEndWithoutTotal: Bool = false,
         fetch: @Sendable (Int, Int) async throws -> Page<T>) async throws -> [T] where T.ID: Sendable {
         var output: [T] = []; var seen = Set<T.ID>(); var offset = 0; var expected: Int?
         for _ in 0..<maxPages {
@@ -103,7 +108,9 @@ public enum Pagination {
             if fresh.isEmpty { throw PulseError.incomplete("repeating API page") }
             offset += page.items.count
             if let expected, output.count >= expected { return output }
-            if expected == nil && page.items.count < limit { return output }
+            // A short follower page can reflect a server-side page cap. Require
+            // an empty terminal page when no total can prove the crawl complete.
+            if !confirmEndWithoutTotal && expected == nil && page.items.count < limit { return output }
         }
         throw PulseError.incomplete("API page limit")
     }

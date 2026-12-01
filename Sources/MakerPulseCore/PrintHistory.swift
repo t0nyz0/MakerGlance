@@ -35,6 +35,25 @@ public struct PrintJob: Codable, Equatable, Identifiable, Sendable {
         return endTime.timeIntervalSince(startTime)
     }
     public var plateLabel: String? { plateName ?? plateIndex.map { "Plate \($0)" } }
+
+    fileprivate mutating func retainMissingDetails(from previous: PrintJob) {
+        title = title ?? previous.title
+        designTitle = designTitle ?? previous.designTitle
+        cover = cover ?? previous.cover
+        status = status ?? previous.status
+        let sameDevice = deviceID == nil || deviceID == previous.deviceID
+        deviceID = deviceID ?? previous.deviceID
+        if sameDevice { deviceName = deviceName ?? previous.deviceName }
+        let samePlate = plateIndex == nil || plateIndex == previous.plateIndex
+        plateIndex = plateIndex ?? previous.plateIndex
+        if samePlate { plateName = plateName ?? previous.plateName }
+        let sameStart = startTime == nil || startTime == previous.startTime
+        startTime = startTime ?? previous.startTime
+        if sameStart && isTerminal { endTime = endTime ?? previous.endTime }
+        estimatedSeconds = estimatedSeconds ?? previous.estimatedSeconds
+        mode = mode ?? previous.mode
+        isPublicProfile = isPublicProfile ?? previous.isPublicProfile
+    }
 }
 public struct PrintHistory: Codable, Equatable, Sendable {
     public var accountID: String
@@ -48,8 +67,11 @@ public struct PrintHistory: Codable, Equatable, Sendable {
         var saved = Dictionary(jobs.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         if batch.complete { for key in Array(saved.keys) { saved[key]?.inLatestCloudCrawl = false } }
         for var job in batch.jobs {
+            let previous = saved[job.id]
+            if let previous { job.retainMissingDetails(from: previous) }
             job.inLatestCloudCrawl = true
-            job.firstObservedAt = saved[job.id]?.firstObservedAt ?? date; job.lastObservedAt = date
+            job.firstObservedAt = previous?.firstObservedAt ?? date
+            job.lastObservedAt = date
             saved[job.id] = job
         }
         jobs = saved.values.sorted { a,b in
@@ -149,7 +171,7 @@ public enum PrintHistoryQuery {
         let start = range == .all ? nil : calendar.date(byAdding: .day, value: -range.rawValue, to: now)
         return jobs.filter { job in
             (outcome == .all || job.outcome == outcome) && (printer == nil || job.deviceName == printer) &&
-            (query.isEmpty || [job.title,job.designTitle,job.deviceName,job.plateName].compactMap { $0 }.contains { $0.localizedStandardContains(query) }) &&
+            (query.isEmpty || [job.title, job.designTitle, job.deviceName, job.plateLabel].compactMap { $0 }.contains { $0.localizedStandardContains(query) }) &&
             (start == nil || job.startTime.map { $0 >= start! && $0 <= now } == true)
         }.sorted { a,b in
             if order == .elapsed, a.elapsedSeconds != b.elapsedSeconds { return (a.elapsedSeconds ?? -1) > (b.elapsedSeconds ?? -1) }

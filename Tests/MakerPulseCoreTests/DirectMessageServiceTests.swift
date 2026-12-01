@@ -3,8 +3,10 @@ import XCTest
 @testable import MakerPulseCore
 
 private actor DirectMessageTransport: HTTPTransport {
-    enum Step: Sendable { case response(HTTPResult), fail, cancel(HTTPResult) }
+    enum Step: Sendable { case response(HTTPResult), fail, cancel(HTTPResult), pause(HTTPResult) }
     private var steps: [Step]
+    private var pausedRequest: CheckedContinuation<Void, Never>?
+    private var waitingForPause: CheckedContinuation<Void, Never>?
     var requests: [URLRequest] = []
     init(_ responses: [HTTPResult]) { steps = responses.map(Step.response) }
     init(steps: [Step]) { self.steps = steps }
@@ -19,7 +21,24 @@ private actor DirectMessageTransport: HTTPTransport {
         case .cancel(let result):
             withUnsafeCurrentTask { $0?.cancel() }
             return result
+        case .pause(let result):
+            await withCheckedContinuation { continuation in
+                pausedRequest = continuation
+                waitingForPause?.resume()
+                waitingForPause = nil
+            }
+            return result
         }
+    }
+
+    func waitForPausedRequest() async {
+        guard pausedRequest == nil else { return }
+        await withCheckedContinuation { waitingForPause = $0 }
+    }
+
+    func resumePausedRequest() {
+        pausedRequest?.resume()
+        pausedRequest = nil
     }
 }
 
@@ -88,6 +107,40 @@ final class DirectMessageServiceTests: XCTestCase {
         do { _ = try await service.authorize(bambuToken: "bambu-test-session", profileID: "42", at: date); XCTFail("Mismatched account must fail") }
         catch { XCTAssertEqual(error as? DirectMessageServiceError, .accountMismatch) }
         let requests = await transport.requests; XCTAssertEqual(requests.count, 1)
+    }
+    func testRemovingOrReplacingBambuSessionStopsUnsentChatGrant() async {
+        for replacement in [nil, "replacement-bambu-session"] as [String?] {
+            let transport = DirectMessageTransport(steps: [.pause(profile()), .response(grant())])
+            let service = DirectMessageService(transport: transport, minimumInterval: 0)
+            let api = MakerWorldAPI(transport: transport, minimumInterval: 0)
+            await api.useSession("bambu-test-session")
+            let authorization = Task { try await api.authorizeDirectMessages(using: service, profileID: "42") }
+            await transport.waitForPausedRequest()
+            await api.useSession(replacement)
+            await transport.resumePausedRequest()
+
+            do { _ = try await authorization.value; XCTFail("Replaced bearer must not authorize chat") }
+            catch { XCTAssertTrue(error is CancellationError) }
+            let requests = await transport.requests
+            XCTAssertEqual(requests.map { $0.url?.path }, ["/v1/design-user-service/my/profile"])
+        }
+    }
+    func testCancellingChatAuthorizationStopsUnsentGrantWithoutRemovingBambuSession() async {
+        let transport = DirectMessageTransport(steps: [.pause(profile()), .response(grant())])
+        let service = DirectMessageService(transport: transport, minimumInterval: 0)
+        let api = MakerWorldAPI(transport: transport, minimumInterval: 0)
+        await api.useSession("bambu-test-session")
+        let authorization = Task { try await api.authorizeDirectMessages(using: service, profileID: "42") }
+        await transport.waitForPausedRequest()
+        authorization.cancel()
+        await transport.resumePausedRequest()
+
+        do { _ = try await authorization.value; XCTFail("Cancelled operation must not authorize chat") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        let requests = await transport.requests
+        let hasSession = await api.hasSession
+        XCTAssertEqual(requests.map { $0.url?.path }, ["/v1/design-user-service/my/profile"])
+        XCTAssertTrue(hasSession)
     }
     func testCredentialGrantFailureIsNeverAutomaticallyRetried() async {
         let transport = DirectMessageTransport([profile(), HTTPResult(data: Data(), status: 503), grant()])
@@ -171,6 +224,27 @@ final class DirectMessageServiceTests: XCTestCase {
         XCTAssertEqual(ranges.compactMap { $0["end"] as? Int }, [100, 200, 205])
         XCTAssertEqual(ranges.compactMap { $0["num"] as? Int }, [100, 100, 5])
     }
+    func testCancellingHistoryWhileFirstRangeIsInFlightStopsLaterAuthenticatedRanges() async {
+        let transport = DirectMessageTransport(steps: [
+            .response(conversations()), .response(sequences(maximum: 205, read: 0)),
+            .pause(pull([], isEnd: false)), .response(pull([], isEnd: false)), .response(pull([]))
+        ])
+        let service = DirectMessageService(transport: transport, minimumInterval: 0)
+        let credential = session(), observedAt = date
+        let snapshot = Task { try await service.snapshot(session: credential, known: nil, at: observedAt) }
+        await transport.waitForPausedRequest()
+        snapshot.cancel()
+        await transport.resumePausedRequest()
+
+        do { _ = try await snapshot.value; XCTFail("Cancelled history must not produce a snapshot") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        let requests = await transport.requests
+        XCTAssertEqual(requests.map { $0.url?.path }, [
+            "/v1/im-service/api/conversation/get_all_conversations",
+            "/v1/im-service/api/msg/get_conversations_has_read_and_max_seq",
+            "/v1/im-service/api/msg/pull_msg_by_seq"
+        ])
+    }
     func testPerUserMinimumAndMaximumLimitVisibleHistory() async throws {
         let transport = DirectMessageTransport([conversations([conversation(minimum: 3, maximum: 4)]), sequences(maximum: 10, read: 0), pull([message(3), message(4)])])
         let batch = try await DirectMessageService(transport: transport, minimumInterval: 0).snapshot(session: session(), known: nil, at: date)
@@ -179,11 +253,62 @@ final class DirectMessageServiceTests: XCTestCase {
         let range = try XCTUnwrap((body(requests[2])["seqRanges"] as? [[String: Any]])?.first)
         XCTAssertEqual(range["begin"] as? Int, 3); XCTAssertEqual(range["end"] as? Int, 4)
     }
-    func testRefreshBudgetRejectsHugeUnreadRangeBeforeHistoryRequests() async {
-        let transport = DirectMessageTransport([conversations(), sequences(maximum: 5_001, read: 0)])
-        do { _ = try await DirectMessageService(transport: transport, minimumInterval: 0).snapshot(session: session(), known: nil, at: date); XCTFail("Unbounded range must fail") }
-        catch { XCTAssertEqual(error as? DirectMessageServiceError, .incomplete) }
-        let requests = await transport.requests; XCTAssertEqual(requests.count, 2)
+    func testRefreshBudgetSavesCheckpointAndContinuesQuietInitialHistoryAfterRestart() async throws {
+        let firstTransport = DirectMessageTransport([conversations(), sequences(maximum: 5_001, read: 0)] + (0..<50).map { _ in pull([]) })
+        let initial = try await DirectMessageService(transport: firstTransport, minimumInterval: 0)
+            .snapshot(session: session(), known: nil, at: date)
+        XCTAssertTrue(initial.hasMoreHistory)
+        XCTAssertEqual(initial.conversations.first?.maximumSequence, 5_001)
+        XCTAssertEqual(initial.conversations.first?.observedThroughSequence, 5_000)
+        let initialRequests = await firstTransport.requests
+        XCTAssertEqual(initialRequests.count, 52)
+        let lastRange = try XCTUnwrap((body(try XCTUnwrap(initialRequests.last))["seqRanges"] as? [[String: Any]])?.first)
+        XCTAssertEqual(lastRange["end"] as? Int, 5_000)
+
+        var state = LibraryState(); state.preferences.userID = "42"
+        var metadata: DirectMessageState?
+        XCTAssertTrue(try DirectMessageAnalytics.ingest(initial, profileID: "42", metadata: &metadata, into: &state, at: date).isEmpty)
+        metadata = try JSONDecoder().decode(DirectMessageState.self, from: JSONEncoder().encode(try XCTUnwrap(metadata)))
+        XCTAssertEqual(try DirectMessageAnalytics.knownSequence(conversationID: "direct-a", profileID: "42", metadata: metadata), 5_000)
+
+        let nextDate = date.addingTimeInterval(30)
+        let nextTransport = DirectMessageTransport([conversations(), sequences(maximum: 5_002, read: 0), pull([message(5_001), message(5_002)])])
+        let next = try await DirectMessageService(transport: nextTransport, minimumInterval: 0)
+            .snapshot(session: session(), known: metadata, at: nextDate)
+        XCTAssertFalse(next.hasMoreHistory)
+        let nextRequests = await nextTransport.requests
+        let resumed = try XCTUnwrap((body(try XCTUnwrap(nextRequests.last))["seqRanges"] as? [[String: Any]])?.first)
+        XCTAssertEqual(resumed["begin"] as? Int, 5_001)
+        let alerts = try DirectMessageAnalytics.ingest(next, profileID: "42", metadata: &metadata, into: &state, at: nextDate)
+        XCTAssertEqual(state.activity.count, 2)
+        XCTAssertEqual(alerts.count, 1)
+        XCTAssertEqual(alerts.first?.id, state.activity.first?.id, "Only messages beyond the quiet initial ceiling may alert")
+        XCTAssertEqual(try DirectMessageAnalytics.knownSequence(conversationID: "direct-a", profileID: "42", metadata: metadata), 5_002)
+    }
+
+    func testMixedBacklogPersistsRangeCoverageWithoutSkippingDeferredConversation() async throws {
+        let conversationRows = conversations([conversation(), conversation("direct-b")])
+        let heads = json(["errCode": 0, "data": ["seqs": [
+            "direct-a": ["maxSeq": 5_001, "hasReadSeq": 5_001],
+            "direct-b": ["maxSeq": 2, "hasReadSeq": 0]
+        ]]])
+        let firstTransport = DirectMessageTransport([conversationRows, heads] + (0..<50).map { _ in pull([]) })
+        var state = LibraryState(); state.preferences.userID = "42"
+        var metadata = try known(maximum: 0)
+        let initial = try await DirectMessageService(transport: firstTransport, minimumInterval: 0)
+            .snapshot(session: session(), known: metadata, at: date)
+        XCTAssertTrue(initial.hasMoreHistory)
+        XCTAssertEqual(initial.conversations.map(\.observedThroughSequence), [5_000, 0])
+        _ = try DirectMessageAnalytics.ingest(initial, profileID: "42", metadata: &metadata, into: &state, at: date)
+        let nextTransport = DirectMessageTransport([conversationRows, heads, pull([]), pull([], id: "direct-b")])
+        let next = try await DirectMessageService(transport: nextTransport, minimumInterval: 0)
+            .snapshot(session: session(), known: metadata, at: date.addingTimeInterval(30))
+        XCTAssertFalse(next.hasMoreHistory)
+        let requests = await nextTransport.requests
+        let ranges = try requests.dropFirst(2).map {
+            try XCTUnwrap((body($0)["seqRanges"] as? [[String: Any]])?.first)
+        }
+        XCTAssertEqual(ranges.compactMap { $0["begin"] as? Int }, [5_001, 1])
     }
     func testHighestSequenceBoundaryDoesNotOverflow() async throws {
         let transport = DirectMessageTransport([conversations(), sequences(maximum: Int64.max, read: Int64.max - 1), pull([])])

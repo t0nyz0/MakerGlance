@@ -28,6 +28,16 @@ final class APIAndStorageTests: XCTestCase {
         XCTAssertThrowsError(try APIParser.models(Data(#"{"hits":[{"title":"Missing id"}]}"#.utf8)))
         XCTAssertThrowsError(try APIParser.profile(Data(#"{"message":"expired"}"#.utf8)))
     }
+    func testPublicMetricDecodingRejectsBooleanFractionNegativeAndOverflow() throws {
+        let profile = try APIParser.profile(Data(#"{"uid":42,"handle":"sample","fanCount":true,"likeCount":2.5,"boostGained":-1,"collectionCount":9223372036854775808,"downloadCount":"104","MWCount":{"myDesignDownloadCount":2.0,"myDesignPrintCount":0}}"#.utf8))
+        XCTAssertNil(profile.counts.followers)
+        XCTAssertNil(profile.counts.likes)
+        XCTAssertNil(profile.counts.boosts)
+        XCTAssertNil(profile.counts.collections)
+        XCTAssertEqual(profile.counts.apiDownloads, 104)
+        XCTAssertEqual(profile.counts.downloads, 2)
+        XCTAssertEqual(profile.counts.prints, 0)
+    }
     func testProfileDownloadsAndPrintsUseAuthoritativeMakerWorldDesignFields() throws {
         let profile = try APIParser.profile(Data(#"{"uid":1,"handle":"maker","fanCount":37,"likeCount":4312,"downloadCount":2718,"collectionCount":778,"favoritesCount":3,"boostGained":16,"MWCount":{"myDesignDownloadCount":1421,"myInstanceDownloadCount":151,"myDesignPrintCount":505,"myInstancePrintCount":301}}"#.utf8))
         XCTAssertEqual(profile.counts.downloads, 1421)
@@ -42,11 +52,13 @@ final class APIAndStorageTests: XCTestCase {
     func testV1DownloadDefinitionMigratesWithoutFalseDropOrMilestone() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("MakerPulseMigration-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
-        let store = try Storage(url: dir.appendingPathComponent("history.sqlite"))
+        let url = dir.appendingPathComponent("history.sqlite")
+        let store = try Storage(url: url)
         var old = LibraryState(); old.schema = 1; old.profileImported = true
         old.profile = Profile(id: "1", name: "Maker", handle: "maker", counts: Counts(downloads: 2718))
         old.highWater["profile:1:downloads"] = 2718
-        try await store.commit(old, samples: ["profile": Sample(date: Date(), counts: old.profile!.counts)])
+        try await store.commit(LibraryState(), samples: ["profile": Sample(date: Date(), counts: old.profile!.counts)])
+        try withRawLibrary(url) { try seedLibraryState(old, in: $0) }
         var restored = try await store.load()
         XCTAssertEqual(restored.schema, 2)
         XCTAssertNil(restored.profile?.counts.downloads)
@@ -76,6 +88,19 @@ final class APIAndStorageTests: XCTestCase {
             let _: [Follower] = try await Pagination.collect { _, _ in Page(items: [], total: 37) }
             XCTFail("A partial crawl must fail")
         } catch { XCTAssertTrue(error is PulseError) }
+    }
+    func testFollowersCrawlContinuesAfterServerCappedPageWithMissingTotal() async throws {
+        let first = Data(#"{"hits":[{"uid":9,"handle":"first","name":"First Follower"}]}"#.utf8)
+        let second = Data(#"{"hits":[{"uid":10,"handle":"second","name":"Second Follower"}]}"#.utf8)
+        let end = Data(#"{"hits":[]}"#.utf8)
+        let transport = FakeTransport([first, second, end].map { HTTPResult(data: $0, status: 200) })
+        let api = MakerWorldAPI(transport: transport, minimumInterval: 0)
+        let followers = try await api.followers(userID: "42")
+        XCTAssertEqual(followers.map(\.id), ["9", "10"])
+        let requests = await transport.requests
+        XCTAssertEqual(requests.compactMap { request in
+            request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "offset" }?.value }
+        }, ["0", "1", "2"])
     }
     func test429BackoffAndLiveRouteWithoutCredentials() async throws {
         let payload = Data(#"{"uid":42,"handle":"t0nyz","name":"t0nyz","fanCount":37,"likeCount":4312}"#.utf8)
@@ -119,6 +144,50 @@ final class APIAndStorageTests: XCTestCase {
         XCTAssertEqual(all.last?.counts.likes, 3)
         let recent = try await store.history(entity: "profile", since: now.addingTimeInterval(-60), limit: 100)
         XCTAssertEqual(recent.count, 2)
+    }
+    func testChartBucketsKeepSparseMetricsWithTheirActualObservationTimes() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("MakerPulseSparseChart-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try Storage(url: dir.appendingPathComponent("history.sqlite"))
+        let dayStart = floor(Date().timeIntervalSince1970 / 86_400) * 86_400 - 86_400
+        let times = [10.0, 15, 20, 43_220, 43_230, 86_410].map { Date(timeIntervalSince1970: dayStart + $0) }
+        let counts = [Counts(likes: 1), Counts(boosts: 10), Counts(downloads: 20), Counts(likes: 5), Counts(downloads: 40), Counts(downloads: 60)]
+        for (date, count) in zip(times, counts) {
+            try await store.commit(LibraryState(), samples: [
+                "profile": Sample(date: date, counts: count),
+                "model:1": Sample(date: date, counts: count),
+                "model:2": Sample(date: date, counts: Counts(likes: 99))
+            ])
+        }
+        let chart = try await store.history(entity: "profile", limit: 2)
+        let modelChart = try await store.history(entity: "model:1", limit: 2)
+        XCTAssertEqual(modelChart, chart)
+        let interval = DateInterval(start: times[0], end: times[5])
+        let likes = HistorySeries.snapshots(chart, metric: .likes, interval: interval)
+        XCTAssertEqual(likes.map(\.date), [times[0], times[3]])
+        XCTAssertEqual(likes.map(\.value), [1, 5])
+        XCTAssertEqual(HistorySeries.snapshots(modelChart, metric: .boosts, interval: interval),
+                       [HistoryPoint(date: times[1], value: 10)])
+        XCTAssertEqual(chart.last?.counts.downloads, 60)
+    }
+    func testBalanceChartsKeepTheLongSpanAndRecentSamplesBeyondRepairLimit() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("MakerPulseBalanceChart-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try Storage(url: dir.appendingPathComponent("history.sqlite"))
+        let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+        let earliest = now.addingTimeInterval(-350 * 86_400)
+        try await store.commit(LibraryState(), balance: BalanceSample(date: earliest, balance: RewardBalance(regularPoints: 1)))
+        for minute in (0..<1_001).reversed() {
+            let date = now.addingTimeInterval(-Double(minute) * 60)
+            try await store.commit(LibraryState(), balance: BalanceSample(date: date, balance: RewardBalance(regularPoints: Decimal(minute))))
+        }
+        let repair = try await store.balanceHistory()
+        let history = try await store.balanceChartHistory(limit: 2)
+        XCTAssertEqual(repair.count, 1_000)
+        XCTAssertGreaterThan(try XCTUnwrap(repair.first).date, earliest)
+        XCTAssertEqual(history.first?.date, earliest)
+        XCTAssertEqual(history.last?.date, now)
+        XCTAssertEqual(Array(history.suffix(repair.count)), repair)
     }
     func testSQLiteRoundTripAndRestartDeduplication() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("MakerPulseTests-\(UUID().uuidString)")

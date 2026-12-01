@@ -47,9 +47,22 @@ public struct RewardBalance: Codable, Sendable, Equatable {
     public func currency(for metric: RewardMetric) -> String? { metric == .cashEstimate ? estimateCurrency ?? currency : walletCurrency ?? currency }
     public mutating func preserveMissing(from old: RewardBalance) {
         totalPoints = totalPoints ?? old.totalPoints; regularPoints = regularPoints ?? old.regularPoints; exclusivePoints = exclusivePoints ?? old.exclusivePoints
-        cashEstimate = cashEstimate ?? old.cashEstimate; cashAvailable = cashAvailable ?? old.cashAvailable; cashPending = cashPending ?? old.cashPending
-        cashIncome = cashIncome ?? old.cashIncome; cashTransferred = cashTransferred ?? old.cashTransferred; cashWithdrawing = cashWithdrawing ?? old.cashWithdrawing
-        estimateCurrency = estimateCurrency ?? old.estimateCurrency; walletCurrency = walletCurrency ?? old.walletCurrency; currency = currency ?? old.currency
+        let priorEstimateCurrency = old.currency(for: .cashEstimate)
+        let priorWalletCurrency = old.currency(for: .cashAvailable)
+        let hasWalletAmounts = [cashAvailable, cashPending, cashIncome, cashTransferred, cashWithdrawing].contains { $0 != nil }
+        // The legacy shared currency applies to a feed only when it supplied
+        // an amount. Collapse to per-feed currencies before carrying values over.
+        estimateCurrency = estimateCurrency ?? (cashEstimate != nil ? currency : nil) ?? priorEstimateCurrency
+        walletCurrency = walletCurrency ?? (hasWalletAmounts ? currency : nil) ?? priorWalletCurrency
+        currency = nil
+        if estimateCurrency == priorEstimateCurrency { cashEstimate = cashEstimate ?? old.cashEstimate }
+        if walletCurrency == priorWalletCurrency {
+            cashAvailable = cashAvailable ?? old.cashAvailable
+            cashPending = cashPending ?? old.cashPending
+            cashIncome = cashIncome ?? old.cashIncome
+            cashTransferred = cashTransferred ?? old.cashTransferred
+            cashWithdrawing = cashWithdrawing ?? old.cashWithdrawing
+        }
     }
 }
 public struct BalanceSample: Codable, Identifiable, Sendable, Equatable {
@@ -108,7 +121,7 @@ public struct AccountPreferences: Codable, Sendable, Equatable {
     public var allowsDirectMessageAlerts: Bool { directMessageNotifications ?? true }
     public init() {}
 }
-public struct AccountState: Codable, Sendable {
+public struct AccountState: Codable, Sendable, Equatable {
     public var preferences = AccountPreferences()
     public var events: [AccountEvent] = []
     public var seenEventIDs: Set<String> = []
@@ -184,20 +197,20 @@ public enum AccountAnalytics {
             }
             let watch = event.modelID.flatMap { state.watches[$0] }
             let enabled = account.preferences.eventNotifications.contains(event.kind) && (event.kind != .boost || (watch?.enabled ?? true) && (watch?.boosts ?? true))
-            guard enabled || (baseline && event.kind != .device) else { continue }
+            guard enabled else { continue }
             guard !(state.dismissedActivityIDs ?? []).contains("remote:\(event.id)") else { continue }
             let activity = Activity(id: "remote:\(event.id)", date: event.occurredAt ?? date, title: event.title,
                 detail: event.detail + (event.occurredAt == nil ? " · original timestamp unavailable" : ""), symbol: event.kind.symbol,
-                isRead: baseline || !enabled, modelID: event.modelID, presentation: event.presentation)
+                isRead: baseline, modelID: event.modelID, presentation: event.presentation)
             state.activity.append(activity)
-            if !baseline && enabled { alerts.append(activity) }
+            if !baseline { alerts.append(activity) }
         }
         state.activity = Array(state.activity.sorted { $0.date > $1.date }.prefix(1000))
         state.account = account; return alerts
     }
 
-    public static func ingestRewards(_ balance: RewardBalance, transactions: [RewardTransaction]?, walletTransactions: [WalletTransaction]? = nil, into state: inout LibraryState, at date: Date, ledgerObservedAt: Date? = nil) -> [Activity] {
-        RewardLedger.ingest(balance, transactions: transactions, walletTransactions: walletTransactions, into: &state, at: date, ledgerObservedAt: ledgerObservedAt)
+    public static func ingestRewards(_ balance: RewardBalance, transactions: [RewardTransaction]?, walletTransactions: [WalletTransaction]? = nil, into state: inout LibraryState, at date: Date, ledgerObservedAt: Date? = nil, metricObservedAt: [RewardMetric: Date] = [:]) -> [Activity] {
+        RewardLedger.ingest(balance, transactions: transactions, walletTransactions: walletTransactions, into: &state, at: date, ledgerObservedAt: ledgerObservedAt, metricObservedAt: metricObservedAt)
     }
     public static func reconciledReason(for metric: RewardMetric, delta: Decimal, transactions: [RewardTransaction]) -> String {
         RewardLedger.match(metric: metric, delta: delta, rows: transactions).text

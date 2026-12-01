@@ -8,7 +8,7 @@ Requests needed to fetch data go to `api.bambulab.com` and `makerworld.com`. Mod
 
 ## Credentials
 
-The email-code/MFA and manual own-session flows are user initiated. A session is validated against the selected creator before it is activated. No password is retained. The saved session uses macOS Keychain with the legacy service `com.t0nyz0.MakerPulse`, account `bambu-session`, and when-unlocked/device-only accessibility for newly created items.
+The email-code/MFA and manual own-session flows are user initiated. A session is validated against the selected creator before it is activated. No password is retained. The saved session uses the macOS login Keychain with the legacy service `com.t0nyz0.MakerPulse` and account `bambu-session`. The login Keychain controls access to the item.
 
 Direct messages use a separate, explicitly requested chat credential in the same Keychain service under account `makerworld-direct-messages-v1`. Connecting can sign another MakerWorld chat client out. Startup and polling reuse the saved credential and never silently create or renew it. HTTP token errors or expiry require an explicit reconnect. Removing the direct-message connection deletes this separate item while retaining local Activity.
 

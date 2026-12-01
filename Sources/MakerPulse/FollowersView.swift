@@ -9,7 +9,7 @@ struct FollowersView: View {
     @State private var includeDeparted = false
     var followers: [Follower] {
         model.state.followers.filter { follower in
-            (includeDeparted || follower.isFollowing) && (search.isEmpty || follower.name.localizedCaseInsensitiveContains(search) || follower.handle.localizedCaseInsensitiveContains(search))
+            (includeDeparted || follower.isFollowing) && (search.isEmpty || follower.name.localizedCaseInsensitiveContains(search) || follower.profileHandle?.localizedCaseInsensitiveContains(search) == true)
         }.sorted { a, b in
             if sort == "Name" { return a.name.localizedStandardCompare(b.name) == .orderedAscending }
             if sort == "Handle" { return a.handle.localizedStandardCompare(b.handle) == .orderedAscending }
@@ -36,10 +36,10 @@ struct FollowersView: View {
             else { HStack(spacing: 15) { followerSearch; Spacer(); followerFilters } }
             Table(followers) {
                 TableColumn("Follower") { follower in
-                    if let url = ActivityLinks.makerProfile(handle: follower.handle) {
+                    if let handle = follower.profileHandle, let url = ActivityLinks.makerProfile(handle: handle) {
                         Link(destination: url) { followerIdentity(follower) }
                             .buttonStyle(.plain).disabled(model.isDemo)
-                            .help("Open \(follower.handle) on MakerWorld")
+                            .help("Open \(handle) on MakerWorld")
                             .accessibilityIdentifier("follower-profile-" + follower.id)
                     } else { followerIdentity(follower) }
                 }.width(max(160, (geometry.size.width - 285) * 0.58))
@@ -52,8 +52,8 @@ struct FollowersView: View {
                         .appFont(size: 12).foregroundStyle(follower.isFollowing ? Palette.accent : .secondary).lineLimit(2)
                 }.width(120 * min(1.25, textScale))
                 TableColumn("") { follower in
-                    if let url = ActivityLinks.makerProfile(handle: follower.handle) {
-                        Link(destination: url) { Image(systemName: "arrow.up.right").foregroundStyle(Palette.secondaryText) }.help("Open \(follower.handle) on MakerWorld").disabled(model.isDemo)
+                    if let handle = follower.profileHandle, let url = ActivityLinks.makerProfile(handle: handle) {
+                        Link(destination: url) { Image(systemName: "arrow.up.right").foregroundStyle(Palette.secondaryText) }.help("Open \(handle) on MakerWorld").disabled(model.isDemo)
                     }
                 }.width(24)
             }
@@ -70,7 +70,13 @@ struct FollowersView: View {
     func followerIdentity(_ follower: Follower) -> some View {
         HStack(spacing: 12) {
             RemoteImage(url: follower.avatar, symbol: "person.fill").frame(width: 32, height: 32).clipShape(Circle())
-            VStack(alignment: .leading, spacing: 3) { Text(follower.name).appFont(.callout, weight: .medium); Text("@\(follower.handle)").appFont(size: 12).foregroundStyle(Palette.secondaryText) }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(follower.name).appFont(.callout, weight: .medium)
+                if let handle = follower.profileHandle {
+                    Text(handle.hasPrefix("@") ? handle : "@\(handle)")
+                        .appFont(size: 12).foregroundStyle(Palette.secondaryText)
+                }
+            }
         }.frame(maxWidth: .infinity, minHeight: 42 * max(1, textScale), alignment: .leading)
             .padding(.vertical, 5).contentShape(Rectangle())
     }

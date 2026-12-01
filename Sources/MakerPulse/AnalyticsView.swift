@@ -3,6 +3,10 @@ import MakerPulseCore
 
 struct AnalyticsView: View {
     @EnvironmentObject var model: AppModel
+    private var localHistoryMetrics: [Metric] {
+        [model.analyticsMetric] + Metric.allCases.filter { $0 != model.analyticsMetric }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -23,7 +27,7 @@ struct AnalyticsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 8) { Text("Local trends").appFont(size: 32, weight: .semibold); Text("Your observations, preserved on this Mac.").foregroundStyle(Palette.secondaryText) }
-                HistoryMosaic(samples: model.histories["profile"] ?? [])
+                HistoryMosaic(samples: model.histories["profile"] ?? [], metrics: localHistoryMetrics)
                 Surface {
                     VStack(alignment: .leading, spacing: 12) {
                         Label("Two useful timelines", systemImage: "clock.arrow.circlepath").appFont(.headline)

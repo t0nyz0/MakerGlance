@@ -44,12 +44,14 @@ public struct DirectMessageConversation: Codable, Equatable, Sendable {
     public var messages: [DirectMessageMetadata]?
     public var maximumSequence: Int64?
     public var readSequence: Int64?
+    public var observedThroughSequence: Int64?
 
     public init(conversationID: String, unreadCount: Int, receiveOption: DirectMessageReceiveOption,
         latestMessage: DirectMessageMetadata?, messages: [DirectMessageMetadata]? = nil,
-        maximumSequence: Int64? = nil, readSequence: Int64? = nil) {
+        maximumSequence: Int64? = nil, readSequence: Int64? = nil, observedThroughSequence: Int64? = nil) {
         self.conversationID = conversationID; self.unreadCount = unreadCount
         self.receiveOption = receiveOption; self.latestMessage = latestMessage
         self.messages = messages; self.maximumSequence = maximumSequence; self.readSequence = readSequence
+        self.observedThroughSequence = observedThroughSequence
     }
 }
