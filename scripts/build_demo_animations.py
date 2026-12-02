@@ -17,8 +17,8 @@ WORKFLOWS = {
     ]),
     "print-check": ("print", (0, 0, 440, 760), [
         "Check 1 — daily print growth",
-        "Check 2 — one more print; NEW appears",
-        "Check 3 — unchanged; NEW clears",
+        "Check 2 — one more print; the blue side appears",
+        "Check 3 — unchanged; the blue side clears",
     ]),
     "history-range": ("history", (0, 0, 790, 1080), [
         "24 hours — six metrics, one observed timeline",
@@ -27,20 +27,25 @@ WORKFLOWS = {
     ]),
 }
 
-def build(source, output):
+def build(source, output, workflow=None):
     checks = json.loads((source / "CAPTURE-CHECKS.json").read_text())
     assert checks["fictionalDataOnly"] and not checks["networkAndKeychainUsed"]
-    assert checks["fullDashboard"] and checks["fullDashboardHeight"] > 1800
-    assert checks["nativeCardsCompactActions"] and checks["nativeHistoryRangeActions"]
+    if workflow is None:
+        assert checks["fullDashboard"] and checks["fullDashboardHeight"] > 1800
+        assert checks["nativeCardsCompactActions"] and checks["nativeHistoryRangeActions"]
     assert checks["latestPrintIncrease"] == 1 and checks["unchangedCheckClearsNew"]
     output.mkdir(parents=True, exist_ok=True)
-    results = {}
-    for name, (prefix, crop, captions) in WORKFLOWS.items():
+    # Targeted recapture retains the unrelated workflows and their provenance.
+    results = json.loads((output / "ANIMATIONS.json").read_text()) if workflow else {}
+    selected = {workflow: WORKFLOWS[workflow]} if workflow else WORKFLOWS
+    for name, (prefix, crop, captions) in selected.items():
         frames = []
         for index, caption in enumerate(captions):
             with Image.open(source / "motion" / f"{prefix}-{index}.png") as image:
                 assert image.size in [(crop[2], crop[3]), (crop[2]*2, crop[3]*2)]
                 native = image.convert("RGB").resize((crop[2], crop[3]), Image.Resampling.LANCZOS)
+            # Crop only the blank canvas beneath the isolated print card.
+            if prefix == "print": native = native.crop((0, 0, native.width, 565))
             frame = Image.new("RGB", (790, native.height + 86), "#1B1C1F")
             frame.paste(native, (0, 86))
             draw = ImageDraw.Draw(frame)
@@ -48,7 +53,7 @@ def build(source, output):
             draw.text((22, 13), caption, font=ImageFont.truetype(BOLD, 21), fill="#F7F8FC")
             draw.text((22, 49), f"OFFLINE DEMO · Fictional observations · Native app capture    {index + 1}/3", font=ImageFont.truetype(FONT, 15), fill="#E6C64D")
             if prefix == "print":
-                notes = [("DAILY GROWTH", "Violet makes prints easy to spot. The number covers the selected growth window."), ("LATEST CHECK", "Blue NEW marks the extra print found in this check. Daily growth remains separate."), ("UNCHANGED CHECK", "NEW clears after a successful unchanged check. Today’s print growth stays visible.")]
+                notes = [("DAILY GROWTH", "Violet makes prints easy to spot. The number covers the selected growth window."), ("LATEST CHECK", "The blue side shows the extra print since the last check. The violet side shows today’s total."), ("UNCHANGED CHECK", "The blue side clears after an unchanged check. Today’s print growth stays visible.")]
                 title, note = notes[index]
                 draw.text((466, 162), title, font=ImageFont.truetype(BOLD, 19), fill="#E6C64D")
                 import textwrap
@@ -96,10 +101,11 @@ if __name__ == "__main__":
     parser.add_argument("capture", type=Path)
     parser.add_argument("output", type=Path, nargs="?")
     parser.add_argument("--verify", action="store_true", help="Validate existing GIFs/posters in the first directory argument")
+    parser.add_argument("--workflow", choices=["print-check"], help="Refresh just the print demo and retain the other two workflows")
     args = parser.parse_args()
     if args.verify:
         verify(args.capture)
     else:
         if args.output is None: parser.error("output directory is required when building")
-        build(args.capture, args.output)
+        build(args.capture, args.output, args.workflow)
         verify(args.output)

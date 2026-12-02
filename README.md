@@ -4,8 +4,8 @@
 <p align="center">Your MakerWorld creator workspace, at home on the Mac.</p>
 <!-- verified-badges:start -->
 <p align="center">
-<a href="#build--try-it"><img src="docs/media/badges/version.svg" alt="source: v3.9.10"></a>
-<a href="docs/LOCAL_VALIDATION.json"><img src="docs/media/badges/tests.svg" alt="local tests: 294 passing"></a>
+<a href="#build--try-it"><img src="docs/media/badges/version.svg" alt="source: v3.9.11"></a>
+<a href="docs/LOCAL_VALIDATION.json"><img src="docs/media/badges/tests.svg" alt="local tests: 299 passing"></a>
 <a href="docs/LOCAL_VALIDATION.json"><img src="docs/media/badges/build.svg" alt="local build: verified"></a>
 <a href="#build--try-it"><img src="docs/media/badges/macos.svg" alt="macOS: 14.0 target"></a>
 <a href="Package.swift"><img src="docs/media/badges/swift.svg" alt="Swift: 6"></a>
@@ -43,11 +43,13 @@ Local history grows from the observations MakerGlance actually collects. Alerts 
 
 The Dashboard’s **Performance** menu defaults to Lifetime. **1 Day** and **1 Week** cover the last 24 and 168 hours. The month and year choices use rolling local calendar windows. These rolling choices show net changes between saved profile totals. **Last Calendar Month (UTC)** sums the daily values returned in the saved Creator Center Models report. Each metric shows its own coverage, so missing days stay visible. [Period definitions and coverage](docs/PERFORMANCE_PERIODS.md).
 
-## Take the visual tour
+## Take the original visual tour
 
 [![MakerGlance visual presentation: local history, clear comparisons and native creator workflows, using fictional native demo data](docs/presentation/preview.png)](docs/presentation/MakerGlance.pdf)
 
 **[Open the 10-slide PDF](docs/presentation/MakerGlance.pdf)** · [Editable PowerPoint](docs/presentation/MakerGlance.pptx) · [Accessible text transcript](docs/presentation/transcript.md)
+
+The tour and some screenshots show an earlier build. The print-check demo below shows the current Cards badge; Compact still uses a small NEW marker.
 
 All images below show **real native app views with fictional offline observations and original model artwork**. No live balances, private messages or account identities are pictured. Demos are focused at readable sizes; full workspace images are linked separately.
 
@@ -68,10 +70,10 @@ All images below show **real native app views with fictional offline observation
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/print-check-poster.png">
-  <img src="docs/media/print-check.gif" alt="Three fictional successful checks: existing violet daily print growth, one extra print with blue NEW, then unchanged totals with NEW cleared">
+  <img src="docs/media/print-check.gif" alt="Three fictional checks: violet daily print growth, one more print in a blue segment labeled since last check, and the same daily total after the blue segment clears">
 </picture>
 
-**Violet prints** brings print growth forward. **Blue NEW** means that metric increased in the latest successful comparable check. The next unchanged check clears NEW; it keeps the daily total. Hover in the app for the separate check-to-check increase and both timestamps.
+**The two-tone badge separates the period total from the latest gain.** The left side shows growth for Today, 24 hours or 7 days. The blue side shows what increased since the last successful comparable check. On an unchanged check, the blue side clears and the period total stays. Print growth keeps its violet styling. Hover for both check times.
 
 [Static view](docs/media/print-check-poster.png). This guided demo replays fictional observations through the real comparison logic; it is not a live service recording. First imports and failed checks never manufacture growth.
 

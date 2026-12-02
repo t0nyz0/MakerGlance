@@ -1,9 +1,9 @@
 {
-  "version": "3.9.10",
-  "build": "38",
-  "tests": 294,
+  "version": "3.9.11",
+  "build": "39",
+  "tests": 299,
   "macos": "14.0",
-  "sourceSHA256": "703ad5e265ec3e35be749ddee58a3e10745bf30fe8d894f8910482bee0343132",
-  "verifiedAtUTC": "2026-12-01T14:21:50+00:00",
+  "sourceSHA256": "253c911e4189ddc38350c3168cf540d4ff29cd8dcaf74cab7aa87582cfcb65c0",
+  "verifiedAtUTC": "2026-12-02T00:31:15+00:00",
   "scope": "Local Apple Silicon tests and optimized ad-hoc build; not a CI result"
 }

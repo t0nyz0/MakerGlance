@@ -8,7 +8,7 @@
   "print-check": {
     "frames": 3,
     "durationSeconds": 7,
-    "bytes": 69749,
+    "bytes": 84112,
     "source": "isolated native demo"
   },
   "history-range": {

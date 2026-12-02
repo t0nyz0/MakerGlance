@@ -246,7 +246,11 @@ private struct FirstSetupCredentialError: LocalizedError {
                 inboxStatus = "Local verification fixtures. No credentials loaded."
                 rewardsStatus = "Local verification fixtures. No credentials loaded."
                 status = "Showing local observations for UI verification"
-                if let flag = CommandLine.arguments.firstIndex(of: "--sidebar-money-audit"), CommandLine.arguments.indices.contains(flag + 1) {
+                if let flag = CommandLine.arguments.firstIndex(of: "--model-badge-audit"), CommandLine.arguments.indices.contains(flag + 1) {
+                    let output = URL(fileURLWithPath: CommandLine.arguments[flag + 1])
+                    do { try FreshPillAuditView.render(model: self, to: output) }
+                    catch { try? FileManager.default.createDirectory(at: output, withIntermediateDirectories: true); try? Data(error.localizedDescription.utf8).write(to: output.appendingPathComponent("error.txt")) }
+                } else if let flag = CommandLine.arguments.firstIndex(of: "--sidebar-money-audit"), CommandLine.arguments.indices.contains(flag + 1) {
                     let output = URL(fileURLWithPath: CommandLine.arguments[flag + 1])
                     do { try await SidebarMoneyAudit.run(model: self, directory: output) }
                     catch { try? FileManager.default.createDirectory(at: output, withIntermediateDirectories: true); try? Data(error.localizedDescription.utf8).write(to: output.appendingPathComponent("error.txt")) }

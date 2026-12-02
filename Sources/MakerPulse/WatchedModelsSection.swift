@@ -70,8 +70,8 @@ struct WatchedModelsSection: View {
                 Text("Choose recent activity, prints, saves, boosts, downloads or likes. Metric sorts can use lifetime totals or gains in the selected window. Missing values sort below known values, including zero. Both layouts share the same order. Equal values use stable title/ID order.")
                 Text("Actual metric changes and model inbox events determine recent-activity order. An unchanged refresh does not make a model newly active. Equal times use stable title/ID order.")
                 Text("Today uses local midnight boundaries. The other windows are rolling periods. Each delta compares observations inside the selected window; a card's first observation marks partial coverage.")
-                Text("A blue NEW pill means an increase was found in the latest comparable check. Hover for the separate check-to-check increase and both check times. The pill's number remains the selected period total.")
-                Text("Violet printer pills emphasize print increases in the selected period. Only the separate blue NEW marker indicates a latest-check increase.")
+                Text("In Cards, the first segment shows the selected period’s total. A blue second segment shows the increase since the latest comparable check. In Compact, NEW marks that same kind of increase. Hover for both check times.")
+                Text("Violet identifies print growth in the selected period, not an increase since the last check.")
                 Text("Snapshots continue while alerts are paused. Collection saves are aggregate counts; individual collection events are unavailable.")
             }
         }

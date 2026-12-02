@@ -161,21 +161,65 @@ struct ModelGrowthBadge: View {
     let delta: Int
     var fresh: LatestMetricIncrease? = nil
     var period = "Today"
+    private var copy: ModelBadgeCopy { ModelBadgeCopy(metric: metric, delta: delta, period: period, fresh: fresh) }
     var printIncrease: Bool { metric == .prints && delta > 0 }
+    private var symbol: String { printIncrease ? "printer.fill" : delta > 0 ? "arrow.up.right" : "arrow.down.right" }
+    private var baseFill: Color { printIncrease ? Palette.printPill : Palette.freshPillBase }
+    private let edge = Color(red: 0.47, green: 0.72, blue: 1)
+
     var body: some View {
-        HStack(spacing: 5) {
-            Label("\(delta > 0 ? "+" : "")\(delta.formatted()) \(metric == .collections ? "saves" : metric.title.lowercased())", systemImage: printIncrease ? "printer.fill" : delta > 0 ? "arrow.up.right" : "arrow.down.right")
-            if fresh != nil { Text("NEW").appFont(size: 9, weight: .bold).padding(.horizontal, printIncrease ? 4 : 0).padding(.vertical, printIncrease ? 2 : 0).background(printIncrease ? Palette.freshPill : .clear, in: Capsule()).accessibilityHidden(true) }
+        Group {
+            if let latest = copy.latest {
+                ViewThatFits(in: .horizontal) {
+                    inlinePill(latest, inset: 8)
+                    if let compact = copy.compactLatest {
+                        inlinePill(compact, inset: 6)
+                    }
+                    VStack(alignment: .leading, spacing: 0) {
+                        Label(copy.scopedTotal, systemImage: symbol)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 8).padding(.vertical, 6)
+                        latestSegment(latest, horizontal: false)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }.background(baseFill, in: RoundedRectangle(cornerRadius: 12))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(edge, lineWidth: 1).allowsHitTesting(false))
+            } else {
+                Label(copy.total, systemImage: symbol).padding(.horizontal, 9).padding(.vertical, 6)
+                    .background(printIncrease ? Palette.printPill : Color.black.opacity(0.82), in: Capsule())
+            }
         }
-            .appFont(size: 11, weight: .semibold).monospacedDigit().padding(.horizontal, 9).padding(.vertical, 6)
-            .foregroundStyle(.white).background(printIncrease ? Palette.printPill : fresh == nil ? Color.black.opacity(0.82) : Palette.freshPill, in: Capsule())
-            .overlay(Capsule().strokeBorder(fresh == nil ? .clear : Color(red: 0.47, green: 0.72, blue: 1), lineWidth: 1))
-            .help(tooltip).accessibilityElement(children: .ignore).accessibilityLabel(tooltip)
+        .appFont(size: 11, weight: .semibold).monospacedDigit().foregroundStyle(.white)
+        .help(tooltip).accessibilityElement(children: .ignore).accessibilityLabel(copy.accessibility)
     }
+
+    private func inlinePill(_ latest: String, inset: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            Label(copy.scopedTotal, systemImage: symbol)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, inset).padding(.vertical, 6)
+            latestSegment(latest, horizontal: true, inset: inset)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    private func latestSegment(_ latest: String, horizontal: Bool, inset: CGFloat = 8) -> some View {
+        Text(latest)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, inset).padding(.vertical, 6)
+            .frame(maxWidth: horizontal ? nil : .infinity, alignment: .leading)
+            .background { Rectangle().fill(Palette.freshPill) }
+            .overlay(alignment: horizontal ? .leading : .top) {
+                Rectangle().fill(edge.opacity(0.5))
+                    .frame(width: horizontal ? 1 : nil, height: horizontal ? nil : 1)
+                    .allowsHitTesting(false)
+            }
+    }
+
     var tooltip: String {
-        let total = "\(period): \(delta > 0 ? "+" : "")\(delta.formatted()) \(metric.title.lowercased())."
-        guard let fresh else { return total + " A blue NEW marker identifies an increase found by the latest comparable check this session." }
-        return total + " +\(fresh.delta.formatted()) since last comparable check. Checked \(fresh.checkedAt.formatted(date: .abbreviated, time: .shortened)); previous check \(fresh.previousCheckAt.formatted(date: .abbreviated, time: .shortened))."
+        guard let fresh, copy.latest != nil else { return copy.accessibility }
+        return copy.accessibility + " Checked \(fresh.checkedAt.formatted(date: .abbreviated, time: .shortened)); previous check \(fresh.previousCheckAt.formatted(date: .abbreviated, time: .shortened))."
     }
 }
 

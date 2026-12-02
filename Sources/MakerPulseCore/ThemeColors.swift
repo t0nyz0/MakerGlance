@@ -10,7 +10,8 @@ public struct ThemeRGB: Equatable, Sendable {
     public func contrast(with other: Self) -> Double { (max(luminance, other.luminance) + 0.05) / (min(luminance, other.luminance) + 0.05) }
 }
 public enum ThemeColors {
-    public static let freshPill = ThemeRGB(0x1D456C)
+    public static let freshPillBase = ThemeRGB(0x152F46)
+    public static let freshPill = ThemeRGB(0x285680)
     public static let printPill = ThemeRGB(0x4B328A)
     public static let lightSurface = ThemeRGB(0xFFFFFF), darkSurface = ThemeRGB(0x28292D)
     public static let lightCanvas = ThemeRGB(0xF5F5F2), darkCanvas = ThemeRGB(0x1B1C1F)

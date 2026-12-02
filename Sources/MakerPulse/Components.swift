@@ -18,6 +18,7 @@ enum Palette {
     static let line = adaptive(ThemeRGB(0xDCDDE4), ThemeRGB(0x33353D))
     static let orange = adaptive(ThemeColors.lightOrange, ThemeColors.darkOrange)
     static let brandTile = Color(nsColor: color(ThemeColors.lightAccent))
+    static let freshPillBase = Color(nsColor: color(ThemeColors.freshPillBase))
     static let freshPill = Color(nsColor: color(ThemeColors.freshPill))
     static let printPill = Color(nsColor: color(ThemeColors.printPill))
     static let onAccent = adaptive(ThemeRGB(0xFFFFFF), ThemeRGB(0x000000))

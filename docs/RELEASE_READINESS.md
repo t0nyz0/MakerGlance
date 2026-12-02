@@ -1,10 +1,16 @@
 # Release readiness
 
+## MakerGlance 3.9.11, build 39
+
+The two-tone model badge separates the selected period's change from gains since the latest comparable check. [Release notes](RELEASE_NOTES_3.9.11.md) · [Local source validation](LOCAL_VALIDATION.json).
+
+Local validation covered 299 Swift tests, eight repository-tool tests, and ten offscreen native fixtures across Dashboard and Models. Fixtures covered light and dark appearance, Today, 24 hours, 7 days, unchanged checks, multiple gains, print emphasis, and narrow cards with enlarged type. The two-tone preview passed strict signature validation and was installed and relaunched on the test Mac. The prepared release build also updates the in-app help copy to distinguish Cards from Compact. Live account behavior and hands-on VoiceOver were not part of this test pass.
+
 ## MakerGlance 3.9.10, build 38
 
 This update improves account ownership checks, protects saved library data, and preserves activity when refreshes overlap. It also improves direct-message catch-up, follower links, reward history, Creator Center charts and cloud print history. [Release notes](RELEASE_NOTES_3.9.10.md).
 
-Local validation covers Swift tests and the optimized Apple Silicon build. The ZIP and DMG pass checksum verification, and the app files extracted from each match the signed build. Finder mounting and installation, live menu-bar interaction, Keychain prompts, and launch on macOS 14 or from a quarantined download remain unverified. [Local source validation](LOCAL_VALIDATION.json).
+Local validation covers Swift tests and the optimized Apple Silicon build. The ZIP and DMG pass checksum verification, and the app files extracted from each match the signed build. Finder mounting and installation, live menu-bar interaction, Keychain prompts, and launch on macOS 14 or from a quarantined download remain unverified. [3.9.10 source validation](https://github.com/t0nyz0/MakerGlance/blob/v3.9.10/docs/LOCAL_VALIDATION.json).
 
 ## MakerGlance 3.9.9, build 37
 

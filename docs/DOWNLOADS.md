@@ -2,7 +2,7 @@
 
 Download the Apple Silicon ZIP or DMG and read the release notes on [GitHub Releases](https://github.com/t0nyz0/MakerGlance/releases/latest).
 
-Version 3.9.10, build 38 improves library recovery, account setup and notification handling during refreshes. It resumes long direct-message catch-up jobs, keeps verified follower profile links when later responses omit handles, and preserves known chart and print history details when a refresh returns incomplete data.
+Version 3.9.11, build 39 separates model growth for the selected period from gains found in the latest comparable check. The two-tone badge appears in Dashboard and Models, and keeps the existing violet treatment for print growth.
 
 The build targets **Apple Silicon (arm64), macOS 14 or later**. Intel is not included. Testing used Apple Silicon on the current macOS; the oldest target has not been exercised.
 
