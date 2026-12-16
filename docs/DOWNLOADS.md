@@ -2,7 +2,7 @@
 
 Download the Apple Silicon ZIP or DMG and read the release notes on [GitHub Releases](https://github.com/t0nyz0/MakerGlance/releases/latest).
 
-Version 3.9.12, build 40 speeds up charts and background checks. It restores private updates after a temporary connection problem, improves boost and reward alerts, and keeps the latest gain visible when today’s total is unchanged.
+Version 3.9.13, build 41 opens MakerWorld destinations from notifications, corrects boost times and sender details when the evidence is clear, and shows token expiry times and support ticket updates.
 
 The build targets **Apple Silicon (arm64), macOS 14 or later**. Intel is not included. Testing used Apple Silicon on the current macOS; the oldest target has not been exercised.
 

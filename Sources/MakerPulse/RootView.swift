@@ -123,7 +123,7 @@ struct ActivityView: View {
                         HStack(alignment: .top) {
                             ActivityRow(activity: item)
                             Button { model.clearActivity(item.id) } label: { Image(systemName: "xmark") }
-                                .buttonStyle(.plain).help("Clear notification").accessibilityLabel("Clear " + item.title)
+                                .buttonStyle(.plain).help("Clear notification").accessibilityLabel("Clear " + item.notificationTitle)
                         }
                         Divider().opacity(0.5) } } }
                 }

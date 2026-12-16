@@ -223,29 +223,47 @@ struct ActivityRow: View {
     var modelTitle: String? { media.modelTitle ?? design?.title }
     var badgeColor: Color { media.rewardMetric == .exclusivePoints ? Palette.orange : media.metric.map(Palette.metric) ?? (media.kind == .boost ? Palette.orange : Palette.accent) }
     var printActivity: Bool { media.metric == .prints }
-    var followerProfile: URL? { ActivityLinks.followerProfile(for: activity, followers: model.state.followers) }
     var body: some View {
-        if let followerProfile {
-            Link(destination: followerProfile) { rowContent }
-                .buttonStyle(.plain).disabled(model.isDemo)
-                .help("Open follower's profile on MakerWorld")
-                .accessibilityIdentifier("activity-follower-profile-" + activity.id)
-        } else { rowContent }
+        let target = ActivityLinks.destination(for: activity, followers: model.state.followers,
+                                               events: model.state.account?.events ?? [], profileHandle: model.state.profile?.handle)
+        if let target {
+            Button { model.openNotification(activity.id) } label: { rowContent(linkLabel: target.label) }
+                .buttonStyle(.plain).disabled(model.isDemo || model.isolatedQA)
+                .accessibilityAddTraits(.isLink)
+                .help(target.label)
+                .accessibilityIdentifier((activity.id.hasPrefix("followers:") ? "activity-follower-profile-" : "activity-web-") + activity.id)
+                .contextMenu {
+                    if media.metric == .boosts || media.kind == .boost {
+                        Link("View boost credits in Transactions", destination: ActivityLinks.pointsTransactions)
+                            .disabled(model.isDemo || model.isolatedQA)
+                    }
+                    if let design {
+                        Button("View model in MakerGlance") { model.showMain(.models, modelID: design.id) }
+                    }
+                }
+        } else if compact || activity.id.hasPrefix("followers:") {
+            let label = activity.id.hasPrefix("followers:") ? "Open followers in MakerGlance" : "Open update details"
+            Button { model.openNotification(activity.id) } label: { rowContent(linkLabel: nil) }
+                .buttonStyle(.plain).help(label)
+                .disabled(model.isDemo || model.isolatedQA)
+        } else {
+            rowContent(linkLabel: nil)
+        }
     }
-    var rowContent: some View {
+    func rowContent(linkLabel: String?) -> some View {
         HStack(alignment: .top, spacing: 13) {
             artwork
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
                     if let actor = media.actorName { Text(actor).fontWeight(.semibold) }
-                    Text(activity.title).fontWeight(media.actorName == nil ? .semibold : .medium).foregroundStyle(printActivity ? Palette.metric(.prints) : .primary)
+                    Text(activity.notificationTitle).fontWeight(media.actorName == nil ? .semibold : .medium).foregroundStyle(printActivity ? Palette.metric(.prints) : .primary)
                     Spacer(minLength: 0)
-                    if followerProfile != nil { Image(systemName: "arrow.up.right").foregroundStyle(Palette.accent).accessibilityLabel("Open profile on MakerWorld") }
+                    if let linkLabel { Image(systemName: "arrow.up.right").foregroundStyle(Palette.accent).accessibilityLabel(linkLabel) }
                     if !activity.isRead { Circle().fill(Palette.accent).frame(width: 6, height: 6).accessibilityLabel("Unread") }
                 }.appFont(size: compact ? 13 : 14).lineLimit(2)
-                if let modelTitle { RewardModelLink(id: activity.modelID, title: modelTitle).appFont(size: 12, weight: .medium).lineLimit(2) }
-                if let content = media.content, !content.isEmpty { Text(content).appFont(size: 12).foregroundStyle(Palette.secondaryText).lineLimit(compact ? 2 : 4) }
-                else if media.kind != .boost || modelTitle == nil { Text(activity.detail).appFont(size: 12).foregroundStyle(Palette.secondaryText).lineLimit(compact ? 2 : 3) }
+                if let modelTitle { Text(modelTitle).appFont(size: 12, weight: .medium).foregroundStyle(Palette.accent).lineLimit(2) }
+                if let content = media.boostExpiryText ?? media.content, !content.isEmpty { Text(content).appFont(size: 12).foregroundStyle(Palette.secondaryText).lineLimit(compact ? 2 : 4) }
+                else if activity.detail != modelTitle && (media.kind != .boost || modelTitle == nil) { Text(activity.detail).appFont(size: 12).foregroundStyle(Palette.secondaryText).lineLimit(compact ? 2 : 3) }
                 HStack(spacing: 7) {
                     Label(badge, systemImage: printActivity ? "printer.fill" : activity.symbol).appFont(size: 12, weight: printActivity ? .semibold : .medium).padding(.horizontal, 7).padding(.vertical, 3).foregroundStyle(printActivity ? .white : badgeColor).background(printActivity ? Palette.printPill : badgeColor.opacity(0.08), in: Capsule())
                     Text((media.originalTimestamp == false ? "Observed " : "") + activity.date.formatted(date: .abbreviated, time: .shortened)).appFont(size: compact ? 11 : 11).foregroundStyle(Palette.secondaryText).help(media.originalTimestamp == false ? "First observed by MakerGlance at this time" : activity.date.formatted(date: .complete, time: .standard))
@@ -254,11 +272,11 @@ struct ActivityRow: View {
         }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             .padding(.vertical, compact ? 10 : 14).padding(.horizontal, 6)
             .background(printActivity ? Palette.metric(.prints).opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 10))
-            .help(activity.detail).accessibilityElement(children: .combine)
+            .help(linkLabel ?? activity.notificationDetail).accessibilityElement(children: .combine)
     }
     var badge: String {
         if let metric = media.rewardMetric, let delta = media.rewardDelta { return (delta > 0 ? "+" : "") + DisplayNumber.decimal(delta) + " " + metric.title.lowercased() }
-        if let delta = media.delta { return (delta > 0 ? "+" : "") + delta.formatted() + " " + (media.metric?.title.lowercased() ?? "change") }
+        if let delta = media.delta, let metric = media.metric { return ModelBadgeCopy.amount(delta, metric: metric) }
         return media.kind?.title ?? media.metric?.title ?? "Update"
     }
     @ViewBuilder var artwork: some View {

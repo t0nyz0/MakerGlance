@@ -129,6 +129,7 @@ public struct AccountState: Codable, Sendable, Equatable {
     public var lastEventSync: Date?
     public var inboxCheckpoints: InboxCheckpoints?
     var pendingInboxBoosts: InboxBoosts?
+    var ledgerBoostOrigins: [String: LedgerBoostOrigin]?
     public var balance: BalanceSample?
     public var balanceRevision = 0
     public var balanceDates: [RewardMetric: Date] = [:]
@@ -145,6 +146,11 @@ public struct AccountState: Codable, Sendable, Equatable {
 }
 
 private extension AccountEvent {
+    var boostTime: Date? {
+        guard let occurredAt, occurredAt.timeIntervalSince1970 > 0, occurredAt < .distantFuture else { return nil }
+        return occurredAt
+    }
+
     var boostResult: (modelID: String, count: Int)? {
         guard kind == .boost, let modelID, let key = metricCorrelationID,
               let suffix = key.split(separator: ":").last, let count = Int(suffix), count > 0,
@@ -237,8 +243,52 @@ public enum AccountAnalytics {
             guard id.hasPrefix("remote:"), let event = updates[String(id.dropFirst(7))] else { continue }
             enrichActivity(&state.activity[i], using: event)
         }
+        let restored = preferInboxBoosts(in: &state.activity, events: account.events, account: &account)
+        let corrected = restored + reconcileBoosts(in: &state.activity, using: account.events)
+        if corrected > 0 { state.activity.sort { $0.date > $1.date } }
         state.account = account
-        return updates.count
+        return updates.count + corrected
+    }
+
+    // A model poll has only an observation time. Only one inbox event with
+    // the exact model and resulting count can supply a single boost's time.
+    // Older versions copied the timestamp flag but left the poll date intact.
+    @discardableResult static func reconcileBoosts(in rows: inout [Activity], using events: [AccountEvent]) -> Int {
+        var matched = Set<String>(), unique: [String: AccountEvent] = [:]
+        for event in events where event.kind == .boost {
+            guard let key = event.metricCorrelationID, event.boostResult != nil else { continue }
+            unique[key] = matched.insert(key).inserted ? event : nil
+        }
+        var corrected = 0
+        for i in rows.indices {
+            let row = rows[i]
+            guard matched.contains(row.id), let media = row.presentation, media.metric == .boosts else { continue }
+            // Legacy multi-boost IDs contain just the final count. A single
+            // constituent's date cannot describe the whole batch.
+            let event = media.delta == 1 ? unique[row.id] : nil
+            // A disabled inbox notification can arrive before the model poll.
+            // Enrich the public alert even when that event is no longer fresh.
+            if let event, event.modelID == row.modelID, let actor = event.presentation,
+               actor.actorName != nil || actor.actorHandle != nil {
+                rows[i].presentation = media.merging(actor)
+                rows[i].detail = event.detail
+            }
+            if let time = event?.boostTime {
+                rows[i].boostObservedAt = row.boostObservedAt ?? row.date
+                rows[i].date = time
+            } else if let observed = row.boostObservedAt {
+                rows[i].date = observed
+                rows[i].boostObservedAt = nil
+            }
+            if media.delta == 1, event == nil, media.kind == .boost {
+                rows[i].detail = media.modelTitle ?? "Model received a boost"
+                rows[i].presentation = ActivityPresentation(modelTitle: media.modelTitle, modelCover: media.modelCover,
+                                                            metric: .boosts, delta: 1)
+            }
+            rows[i].presentation?.originalTimestamp = event?.boostTime != nil
+            if rows[i] != row { corrected += 1 }
+        }
+        return corrected
     }
 
     private static func enrichActivity(_ activity: inout Activity, using event: AccountEvent) {
@@ -256,16 +306,26 @@ public enum AccountAnalytics {
         var boosts = InboxBoosts(in: state)
         let previous = Dictionary(account.events.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let observations = events.map { incoming -> AccountEvent in
-            guard let old = previous[incoming.id] else { return incoming }
-            var result = InboxEventParser.enriching(incoming, from: old)
+            let old = previous[incoming.id]
+            var result = old.map { InboxEventParser.enriching(incoming, from: $0) } ?? incoming
+            guard result.kind == .boost else { return result }
+            // A sparse refetch must not undo an earlier verified timestamp.
+            result.occurredAt = result.boostTime ?? (old?.kind == .boost ? old?.boostTime : nil)
+            result.presentation?.originalTimestamp = result.occurredAt != nil
             // A later response can omit the total or reflect a newer count.
             // One event can claim only its original verified boost.
-            if old.kind == .boost, result.kind == .boost, old.metricCorrelationID != nil {
+            if let old, old.kind == .boost, old.metricCorrelationID != nil {
                 result.modelID = old.modelID
                 result.metricCorrelationID = old.metricCorrelationID
+                if let saved = old.presentation, result.presentation?.actorName == nil,
+                   result.presentation?.actorHandle == nil, saved.actorName != nil || saved.actorHandle != nil {
+                    result.presentation = saved.merging(result.presentation)
+                    result.detail = old.detail
+                }
             }
             return result
         }
+        preferInboxBoosts(in: &state.activity, events: observations, account: &account)
         let fresh = observations.filter { account.seenEventIDs.insert($0.id).inserted }
         let updates = Dictionary(observations.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         account.events = account.events.map { updates[$0.id] ?? $0 }
@@ -277,15 +337,17 @@ public enum AccountAnalytics {
                 boosts.record(update, highWater: state.highWater)
             }
         }
-        account.events = Array((fresh + account.events).sorted { ($0.occurredAt ?? .distantPast) > ($1.occurredAt ?? .distantPast) }.prefix(5000))
         account.eventsImported = true; account.lastEventSync = date
         var alerts: [Activity] = []
         var ranges: [String: [ClosedRange<Int>]]?
         for event in fresh {
             if let correlation = event.metricCorrelationID, (state.dismissedActivityIDs ?? []).contains(correlation) { continue }
             if let correlation = event.metricCorrelationID, let i = state.activity.firstIndex(where: { $0.id == correlation }) {
-                state.activity[i].detail = event.detail
-                state.activity[i].presentation = (state.activity[i].presentation ?? ActivityPresentation()).merging(event.presentation)
+                // Single boosts are reconciled below after checking uniqueness.
+                if state.activity[i].presentation?.delta != 1 {
+                    state.activity[i].detail = event.detail
+                    state.activity[i].presentation = (state.activity[i].presentation ?? ActivityPresentation()).merging(event.presentation)
+                }
                 continue
             }
             if let (id, count) = event.boostResult {
@@ -306,6 +368,11 @@ public enum AccountAnalytics {
             boosts.record(event, highWater: state.highWater)
             if !quiet { alerts.append(activity) }
         }
+        let combined = fresh + account.events
+        if observations.contains(where: { $0.kind == .boost }) {
+            reconcileBoosts(in: &state.activity, using: combined)
+        }
+        account.events = Array(combined.sorted { ($0.occurredAt ?? .distantPast) > ($1.occurredAt ?? .distantPast) }.prefix(5000))
         state.activity = Array(state.activity.sorted { $0.date > $1.date }.prefix(1000))
         boosts.limitToRecentEvents(account.events)
         account.pendingInboxBoosts = boosts

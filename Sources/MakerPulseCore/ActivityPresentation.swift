@@ -23,9 +23,15 @@ public struct ActivityPresentation: Codable, Equatable, Sendable {
     }
     public func merging(_ incoming: Self?) -> Self {
         guard let incoming else { return self }
+        var fields = eventFields
+        if let update = incoming.eventFields {
+            fields = (fields ?? [:]).merging(update, uniquingKeysWith: { _, new in new })
+            if update["ticketConflict"] == "true" { fields?["supportTicketID"] = nil }
+            if update["supportTicketID"] != nil { fields?["ticketConflict"] = nil }
+        }
         return Self(actorID: incoming.actorID ?? actorID, rewardMetric: incoming.rewardMetric ?? rewardMetric, rewardDelta: incoming.rewardDelta ?? rewardDelta, actorName: incoming.actorName ?? actorName, actorHandle: incoming.actorHandle ?? actorHandle, actorAvatar: incoming.actorAvatar ?? actorAvatar,
             modelTitle: incoming.modelTitle ?? modelTitle, modelCover: incoming.modelCover ?? modelCover, content: incoming.content ?? content,
-            eventFields: eventFields == nil && incoming.eventFields == nil ? nil : (eventFields ?? [:]).merging(incoming.eventFields ?? [:], uniquingKeysWith: { _, new in new }), kind: incoming.kind ?? kind,
+            eventFields: fields, kind: incoming.kind ?? kind,
             metric: incoming.metric ?? metric, delta: incoming.delta ?? delta, originalTimestamp: incoming.originalTimestamp ?? originalTimestamp)
     }
 }
@@ -48,4 +54,15 @@ public enum ImageURLPolicy {
         }
         url.queryItems = query; return url.url
     }
+}
+
+public extension Activity {
+    var notificationTitle: String {
+        if id.hasPrefix("model:"), let metric = presentation?.metric, let delta = presentation?.delta {
+            return ModelBadgeCopy.amount(delta, metric: metric)
+        }
+        return title
+    }
+
+    var notificationDetail: String { presentation?.boostExpiryText ?? detail }
 }

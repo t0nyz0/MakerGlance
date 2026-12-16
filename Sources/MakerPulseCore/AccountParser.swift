@@ -107,9 +107,18 @@ public enum AccountParser {
             let detail = pieces.isEmpty ? "MakerWorld event type \(rawType). Details are unavailable for this event type." : pieces.joined(separator: " · ")
             let total = payload["designBoostCnt"].string
             let correlation = kind == .boost ? modelID.flatMap { id in total.map { "model:\(id):boosts:\($0)" } } : nil
+            // Only a stable discussion ID can point into a thread. The outer
+            // notification ID identifies the inbox record, not the comment.
+            let replyID: String? = switch match?.0 {
+            case "designCommented": payload["commentInfo"]["id"].string
+            case "commentReplied": payload["commentReply"]["id"].string
+            case "instRating": payload["id"].string
+            default: nil
+            }
+            let discussion = replyID.flatMap { ProfileSetup.validID($0) ? ["replyID": $0] : nil }
             let media = ActivityPresentation(actorID: event["from"]["uid"].string ?? event["from"]["id"].string, actorName: sender, actorHandle: event["from"]["handle"].string, actorAvatar: event["from"]["avatar"].string,
                 modelTitle: modelTitle, modelCover: design["cover"].string ?? design["coverUrl"].string ?? payload["cover"].string,
-                content: content.map(plainText), kind: kind, originalTimestamp: event["createTime"].date != nil)
+                content: content.map(plainText), eventFields: discussion, kind: kind, originalTimestamp: event["createTime"].date != nil)
             return AccountEvent(id: id, kind: kind, rawType: rawType, title: match?.2 ?? "MakerWorld update (\(rawType))", detail: String(detail.prefix(2000)), occurredAt: event["createTime"].date, modelID: modelID, metricCorrelationID: correlation, presentation: media)
         }, total: try root["total"].pageTotal)
     }

@@ -131,6 +131,8 @@ public struct Activity: Codable, Identifiable, Equatable, Sendable {
     public var isRead: Bool
     public var modelID: String?
     public var presentation: ActivityPresentation?
+    // Restore the public reading if later inbox evidence proves ambiguous.
+    var boostObservedAt: Date?
     public init(id: String, date: Date, title: String, detail: String, symbol: String, isRead: Bool = false, modelID: String? = nil, presentation: ActivityPresentation? = nil) {
         self.id = id; self.date = date; self.title = title; self.detail = detail; self.symbol = symbol; self.isRead = isRead; self.modelID = modelID
         self.presentation = presentation

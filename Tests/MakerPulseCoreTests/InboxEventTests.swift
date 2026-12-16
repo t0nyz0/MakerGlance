@@ -64,8 +64,8 @@ final class InboxEventTests: XCTestCase {
     func testBoostTokenMessagesStayDistinctFromModelBoostsAndKeepSuppliedExpiry() throws {
         let rows = try parse(#"{"hits":[{"id":1,"type":501,"pointBoostingRightGet":{"expireAt":"2026-12-01T12:00:00Z"}},{"id":2,"type":502,"pointBoostingRightExpireRemind":{"expireAt":"2026-12-02T12:00:00Z"}}]}"#)
         XCTAssertEqual(rows.map(\.kind), [.system, .system])
-        XCTAssertEqual(rows[0].title, "Boost tokens received"); XCTAssertEqual(rows[1].title, "Boost token expiry reminder")
-        XCTAssertTrue(rows[0].detail.contains("2026-12-01T12:00:00Z")); XCTAssertTrue(rows[1].detail.contains("2026-12-02T12:00:00Z"))
+        XCTAssertEqual(rows[0].title, "New Boost Token"); XCTAssertEqual(rows[1].title, "Boost token expiry reminder")
+        XCTAssertEqual(rows.map { $0.presentation?.eventFields?["expiry"] }, ["2026-12-01T12:00:00Z", "2026-12-02T12:00:00Z"])
         XCTAssertTrue(rows.allSatisfy { $0.metricCorrelationID == nil && $0.modelID == nil })
     }
     func testCommunityUsesPayloadUserAndDoesNotInferModelIdentity() throws {

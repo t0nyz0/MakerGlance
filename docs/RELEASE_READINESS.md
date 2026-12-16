@@ -1,8 +1,14 @@
 # Release readiness
 
+## MakerGlance 3.9.13, build 41
+
+This update corrects boost details and adds navigation from alerts to MakerWorld. [Release notes](RELEASE_NOTES_3.9.13.md) · [Source validation](LOCAL_VALIDATION.json) · [Notification details](INBOX_EVENT_SCHEMAS.md).
+
+All 387 Swift tests passed in debug and optimized builds, plus debug runs in Chicago, UTC and Auckland time zones. Eight repository-tool tests passed. The installed app matched the local signed bundle and displayed 3.9.13 build 41 in Settings after relaunch. Native checks covered the inbox, Boost Tokens, received boost credits, Messages, a comment and a rating. Banner routing was verified in tests. No new system alert was sent during verification.
+
 ## MakerGlance 3.9.12, build 40
 
-This update reduces work on large histories, recovers private monitoring after startup connectivity failures and corrects duplicate alerts and missing gains. [Release notes](RELEASE_NOTES_3.9.12.md) · [Local source validation](LOCAL_VALIDATION.json).
+This update reduces work on large histories, recovers private monitoring after startup connectivity failures and corrects duplicate alerts and missing gains. [Release notes](RELEASE_NOTES_3.9.12.md) · [Local source validation](https://github.com/t0nyz0/MakerGlance/blob/v3.9.12/docs/LOCAL_VALIDATION.json).
 
 All 362 Swift tests passed in debug and optimized builds. The debug suite also passed with Chicago, UTC and Auckland time zones. Tests include simulated network failures, temporary SQLite libraries, upgrade scenarios, ten offscreen card fixtures and large chart renders. Eight repository-tool tests passed.
 

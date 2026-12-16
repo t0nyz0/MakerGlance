@@ -201,6 +201,37 @@ public actor Storage {
         return output
     }
 
+    // Confirm the two consecutive samples around an existing alert. The
+    // exact poll must exist; an older chart point is not a substitute.
+    func confirmedBoostStarts(for polls: [BoostPoll]) throws -> [String: Date] {
+        guard !polls.isEmpty else { return [:] }
+        let statement = try prepare("""
+            SELECT time,payload FROM samples
+            WHERE entity=? AND time<=? ORDER BY time DESC LIMIT 2
+            """)
+        defer { sqlite3_finalize(statement) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        func sample() throws -> (time: Double, boosts: Int?)? {
+            let result = sqlite3_step(statement)
+            if result == SQLITE_DONE { return nil }
+            guard result == SQLITE_ROW else { throw error() }
+            let counts = try decoder.decode(Counts.self, from: blob(statement, column: 1))
+            return (sqlite3_column_double(statement, 0), counts.boosts)
+        }
+        var starts: [String: Date] = [:]
+        for poll in polls {
+            try Task.checkCancellation()
+            defer { sqlite3_reset(statement) }
+            let time = poll.observedAt.timeIntervalSince1970
+            guard sqlite3_bind_text(statement, 1, "model:\(poll.modelID)", -1, transient) == SQLITE_OK,
+                  sqlite3_bind_double(statement, 2, time) == SQLITE_OK else { throw error() }
+            guard let current = try sample(), current.time == time, current.boosts == poll.count,
+                  let previous = try sample(), previous.boosts == poll.count - 1 else { continue }
+            starts[poll.activityID] = Date(timeIntervalSince1970: previous.time)
+        }
+        return starts
+    }
+
     // Activity ordering needs actual transition times, never chart buckets.
     // One preceding snapshot permits observing a change at the range boundary;
     // range deltas still start with the first observation inside the window.

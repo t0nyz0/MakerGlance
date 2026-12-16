@@ -61,14 +61,18 @@ public enum Analytics {
                     // without allocating one activity or ID per counter step.
                     let result = metric == .boosts && change > 1 ? "\(old + 1)-\(resultingCount)" : String(resultingCount)
                     events.append(Activity(id: "\(key):\(result)", date: date,
-                        title: "+\(change.formatted()) \(metric.title.lowercased())", detail: model.title,
+                        title: ModelBadgeCopy.amount(change, metric: metric), detail: model.title,
                         symbol: metric.symbol, modelID: model.id, presentation: ActivityPresentation(modelTitle: model.title, modelCover: model.cover, metric: metric, delta: change, originalTimestamp: false)))
                 }
             }
         }
         if state.account?.eventsImported == true { state.account?.pendingInboxBoosts = inboxBoosts }
         state.models = models; state.lastModelSync = date
-        return append(events, into: &state)
+        let changed = events.contains { $0.presentation?.metric == .boosts } &&
+            AccountAnalytics.reconcileBoosts(in: &events, using: state.account?.events ?? []) > 0
+        let fresh = append(events, into: &state)
+        if changed { state.activity.sort { $0.date > $1.date } }
+        return fresh
     }
 
     // Only call this after a complete, deduplicated crawl. Existing followers have

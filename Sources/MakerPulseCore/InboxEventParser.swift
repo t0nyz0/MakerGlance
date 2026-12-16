@@ -1,5 +1,14 @@
 import Foundation
 
+extension ActivityPresentation {
+    /// Reformat the original instant at display time if the Mac changes zones.
+    public var boostExpiryText: String? {
+        guard kind == .system, let fields = eventFields,
+              fields["boostTokenType"] == "501" || fields["boostTokenType"] == "502" else { return nil }
+        return InboxEventParser.expiryText(fields["expiry"])
+    }
+}
+
 // Independently implemented from verified MakerWorld web field names. See
 // docs/INBOX_EVENT_SCHEMAS.md; unsupported types deliberately stay explicit.
 enum InboxEventParser {
@@ -9,6 +18,8 @@ enum InboxEventParser {
         let kind: EventKind
         let title: String
         let summary: String
+        var isTicket: Bool { type == "414" || type == "416" }
+        var isToken: Bool { type == "501" || type == "502" }
     }
     static let definitions: [Definition] = [
         .init(type: "101", key: "draftSliceFailed", kind: .model, title: "Print-profile slicing failed", summary: "MakerWorld could not slice a draft print profile."),
@@ -19,7 +30,9 @@ enum InboxEventParser {
         .init(type: "368", key: "auditSystem", kind: .system, title: "Copyright review update", summary: "MakerWorld updated a copyright review. Review details are unavailable."),
         .init(type: "401", key: "system", kind: .system, title: "MakerWorld system update", summary: "MakerWorld posted a system message. Message details are unavailable."),
         .init(type: "412", key: "systemForWeb", kind: .system, title: "MakerWorld system update", summary: "MakerWorld posted a system message. Message details are unavailable."),
-        .init(type: "501", key: "pointBoostingRightGet", kind: .system, title: "Boost tokens received", summary: "MakerWorld reports new boost tokens. Token and expiry details are unavailable."),
+        .init(type: "414", key: "ticketCustomerServiceReplyMW", kind: .system, title: "New reply to your support ticket", summary: "Open Support Tickets on MakerWorld to read the reply."),
+        .init(type: "416", key: "ticketCloseOverdueMW", kind: .system, title: "Support ticket temporarily closed", summary: "MakerWorld closed your ticket due to inactivity. Reply to reopen it."),
+        .init(type: "501", key: "pointBoostingRightGet", kind: .system, title: "New Boost Token", summary: "Use this token to boost a model. The expiry date is unavailable."),
         .init(type: "502", key: "pointBoostingRightExpireRemind", kind: .system, title: "Boost token expiry reminder", summary: "MakerWorld sent a boost token expiry reminder. The expiry date is unavailable."),
         .init(type: "604", key: "communityPostFollowingLatest", kind: .community, title: "New community post", summary: "A creator you follow posted to the community."),
         .init(type: "811", key: "newSubscriberForCreator", kind: .system, title: "New subscriber", summary: "Someone subscribed to your membership. Subscriber and tier details are unavailable."),
@@ -28,9 +41,40 @@ enum InboxEventParser {
 
     static func definition(for type: String) -> Definition? { definitions.first { $0.type == type } }
 
+    fileprivate static func expiryText(_ raw: String?) -> String? {
+        // A bare date or a clock time without an offset is not a verified instant.
+        guard let raw,
+              raw.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})/) != nil,
+              let date = JSONNode.text(raw).date else { return nil }
+        return "Expires \(date.formatted(date: .abbreviated, time: .shortened))"
+    }
+
     static func parse(_ event: JSONNode, id: String, type: String) -> AccountEvent? {
         guard let definition = definition(for: type) else { return nil }
         let payload = event[definition.key]
+        if definition.isTicket || definition.isToken {
+            // Route only by an unambiguous MakerWorld ticket number.
+            // Never store correspondence or synthesize a prefix for numeric IDs.
+            var fields: [String: String] = [:]
+            var content: String?
+            if definition.isTicket {
+                let candidates = Set([payload["troubleId"].string, payload["id"].string].compactMap { $0 }
+                    .filter { $0.wholeMatch(of: /MU[0-9]{1,32}/) != nil })
+                if candidates.count == 1 { fields["supportTicketID"] = candidates.first }
+                if candidates.count > 1 { fields["ticketConflict"] = "true" }
+            } else {
+                fields["boostTokenType"] = type
+                if let raw = text(payload["expireAt"]), let expiry = expiryText(raw) {
+                    fields["expiry"] = raw
+                    content = expiry
+                }
+            }
+            let time = event["createTime"].date
+            let media = ActivityPresentation(content: content, eventFields: fields.isEmpty ? nil : fields,
+                                             kind: definition.kind, originalTimestamp: time != nil)
+            return AccountEvent(id: id, kind: definition.kind, rawType: type, title: definition.title,
+                                detail: content ?? definition.summary, occurredAt: time, presentation: media)
+        }
         var actor = event["from"]
         if type == "811" { actor = payload["userInfo"] }
         if type == "604" { actor = payload["user"] }
@@ -40,12 +84,15 @@ enum InboxEventParser {
         let modelTitle = text(design["title"]) ?? text(draft["designTitle"])
         let profileTitle = text(profile["title"]) ?? text(draft["instanceTitle"])
         let values: [String: String?] = ["name": name, "model": modelTitle, "profile": profileTitle,
-            "tier": text(payload["membershipLevelInfo"]["title"]), "expiry": text(payload["expireAt"]),
+            "tier": text(payload["membershipLevelInfo"]["title"]),
             "title": text(system["title"]), "body": text(system["newContent"]),
             "review": text(payload["content"]), "reviewDetail": text(payload["contentDetail"]), "reviewAction": text(payload["opDesc"]),
             "badge": text(payload["badgeTitle"]), "milestone": text(payload["sparkAward"]["milestone"]),
             "imported": text(payload["draftImportInfo"]["successNum"]), "failed": text(payload["draftImportInfo"]["failedNum"])]
-        let fields = values.compactMapValues { $0 }
+        var fields = values.compactMapValues { $0 }
+        if type == "254", let id = profile["id"].string, id.wholeMatch(of: /[1-9][0-9]{0,31}/) != nil {
+            fields["instanceID"] = id
+        }
         let display = render(fields, definition: definition)
         let media = ActivityPresentation(actorID: actor["uid"].string ?? actor["id"].string,
             actorName: name, actorHandle: text(actor["handle"]), actorAvatar: actor["avatar"].string,
@@ -66,11 +113,7 @@ enum InboxEventParser {
             else if let name { pieces = ["\(name) subscribed to your membership. Tier details are unavailable."] }
             else if let tier { pieces = ["Someone subscribed to your \(tier) tier. Subscriber details are unavailable."] }
         case "501", "502":
-            // Preserve the supplied timestamp, rather than guessing its timezone
-            // or the number of tokens from a notification template.
-            if let expiry = fields["expiry"] {
-                pieces = [definition.type == "501" ? "Boost tokens received." : "Boost token expiry reminder.", "Expires: \(expiry)"]
-            }
+            if let expiry = expiryText(fields["expiry"]) { pieces = [expiry] }
         case "401", "412":
             title = fields["title"] ?? title
             pieces = [fields["body"]].compactMap { $0 }
@@ -98,7 +141,8 @@ enum InboxEventParser {
         result.occurredAt = incoming.occurredAt ?? old.occurredAt
         result.presentation = (old.presentation ?? ActivityPresentation()).merging(incoming.presentation)
         if old.occurredAt != nil { result.presentation?.originalTimestamp = true }
-        if let fields = result.presentation?.eventFields {
+        if let fields = result.presentation?.eventFields, !definition.isTicket,
+           !definition.isToken || fields["expiry"] != nil {
             let display = render(fields, definition: definition)
             result.title = display.title; result.detail = display.detail
             result.presentation?.content = display.content
@@ -109,13 +153,36 @@ enum InboxEventParser {
         return result
     }
 
-    // A title-only repair is possible even when older versions discarded the
-    // payload. Never infer an identity, tier, date, model or quantity from type.
+    // Only upgrade templates produced by older versions. A previously verified
+    // richer description must survive either a migration or a sparse refresh.
     static func upgrade(_ event: AccountEvent) -> AccountEvent? {
-        guard event.title == "MakerWorld update (\(event.rawType))", let definition = definition(for: event.rawType) else { return nil }
+        guard let definition = definition(for: event.rawType) else { return nil }
+        let generic = event.title == "MakerWorld update (\(event.rawType))"
+        let unavailable = event.detail == "MakerWorld event type \(event.rawType). Details are unavailable for this event type."
         var result = event
+        if definition.isToken, event.presentation?.eventFields?["boostTokenType"] == nil {
+            let receipt = definition.type == "501"
+            let oldTitle = receipt ? "Boost tokens received" : definition.title
+            let oldSummary = receipt ? "MakerWorld reports new boost tokens. Token and expiry details are unavailable." : definition.summary
+            guard generic || event.title == oldTitle || event.title == definition.title else { return nil }
+            var fields = event.presentation?.eventFields ?? [:]
+            let oldPrefix = oldTitle + ". · Expires: "
+            guard unavailable || event.detail == oldSummary || event.detail == definition.summary ||
+                  event.detail.hasPrefix(oldPrefix) else { return nil }
+            if fields["expiry"] == nil, event.detail.hasPrefix(oldPrefix) {
+                let raw = String(event.detail.dropFirst(oldPrefix.count))
+                if expiryText(raw) != nil { fields["expiry"] = raw }
+            }
+            fields["boostTokenType"] = event.rawType
+            let display = render(fields, definition: definition)
+            result.title = display.title; result.detail = display.detail; result.kind = definition.kind
+            result.presentation = (event.presentation ?? ActivityPresentation()).merging(
+                ActivityPresentation(content: display.detail, eventFields: fields, kind: definition.kind))
+            return result
+        }
+        guard generic else { return nil }
         result.title = definition.title; result.kind = definition.kind
-        if event.detail == "MakerWorld event type \(event.rawType). Details are unavailable for this event type." { result.detail = definition.summary }
+        if unavailable { result.detail = definition.summary }
         result.presentation = (event.presentation ?? ActivityPresentation()).merging(ActivityPresentation(kind: definition.kind))
         return result
     }

@@ -4,8 +4,8 @@
 <p align="center">Your MakerWorld creator workspace, at home on the Mac.</p>
 <!-- verified-badges:start -->
 <p align="center">
-<a href="#build--try-it"><img src="docs/media/badges/version.svg" alt="source: v3.9.12"></a>
-<a href="docs/LOCAL_VALIDATION.json"><img src="docs/media/badges/tests.svg" alt="local tests: 362 passing"></a>
+<a href="#build--try-it"><img src="docs/media/badges/version.svg" alt="source: v3.9.13"></a>
+<a href="docs/LOCAL_VALIDATION.json"><img src="docs/media/badges/tests.svg" alt="local tests: 387 passing"></a>
 <a href="docs/LOCAL_VALIDATION.json"><img src="docs/media/badges/build.svg" alt="local build: verified"></a>
 <a href="#build--try-it"><img src="docs/media/badges/macos.svg" alt="macOS: 14.0 target"></a>
 <a href="Package.swift"><img src="docs/media/badges/swift.svg" alt="Swift: 6"></a>
@@ -111,6 +111,8 @@ The existing authorized Bambu connection supplies the read-only task feed; no St
 [![Searchable fictional follower list: existing followers have unknown dates, newly observed followers have honest first-seen timestamps](docs/media/followers-focused.png)](docs/media/followers-light.png)
 
 **A useful first-seen timeline.** Search and sort followers. Existing accounts stay date unknown; new observations get a persistent first-seen time, never a guessed original follow date.
+
+**Go straight to MakerWorld.** Click an alert in Activity, the dashboard, the menu bar or a macOS notification. Boosts open [Boost Tokens](https://makerworld.com/en/boost) and direct messages open [Messages](https://makerworld.com/en/my/message). To check points earned from a received boost, right-click its row and choose **View boost credits in Transactions**. A comment, rating or support reply opens its discussion or ticket when MakerWorld provides the necessary identifiers. Otherwise, the matching inbox section opens.
 
 Click a follower's name or avatar in the Followers table, or an identified single-follower entry in Activity, the dashboard or the tray, to open that person's MakerWorld profile in your browser. Single-follower macOS notification clicks use the same identity lookup, including older delivered notifications whose follower ID is still known. Grouped follower notifications open the follower list; mixed update summaries open Activity. The tray has **Mark all read** beside its unread count; Activity also supports clearing individual updates or the inbox. These actions stay local. Choose notification categories in Settings; printer/device updates are off by default.
 

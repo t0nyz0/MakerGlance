@@ -143,11 +143,13 @@ private struct FirstSetupCredentialError: LocalizedError {
     }
     func openNotification(_ identifier: String) {
         guard !isDemo, !isolatedQA else { return }
-        switch ActivityLinks.notificationDestination(for: identifier, activities: state.activity, followers: state.followers) {
-        case .profile(let url):
+        switch ActivityLinks.notificationDestination(for: identifier, activities: state.activity, followers: state.followers,
+                                                     events: state.account?.events ?? [], profileHandle: state.profile?.handle) {
+        case .profile(let url), .website(let url):
             if NSWorkspace.shared.open(url) {
-                if ActivityAlerts.markRead([identifier], in: &state) { save() }
-                removeSystemNotifications(for: [identifier])
+                let ids = Set(identifier.split(separator: "|").map(String.init))
+                if ActivityAlerts.markRead(ids, in: &state) { save(); scheduleRewardDeadline() }
+                removeSystemNotifications(for: ids)
             } else {
                 showMain(.activity)
             }
@@ -237,6 +239,7 @@ private struct FirstSetupCredentialError: LocalizedError {
                 var repaired = saved
                 RewardLedger.repair(&repaired, history: rewardsHistory)
                 AccountAnalytics.repairEventDescriptions(in: &repaired)
+                await AccountAnalytics.repairLedgerBoosts(in: &repaired, storage: store)
                 return repaired
             }.value
             if !(state.account?.preferences.eventNotifications.contains(.device) ?? false) {
@@ -609,6 +612,7 @@ private struct FirstSetupCredentialError: LocalizedError {
                     var next = current
                     let fresh = AccountAnalytics.ingestRewards(observedBalance, transactions: ledger,
                         walletTransactions: walletLedger, into: &next, at: date, ledgerObservedAt: ledgerTime, metricObservedAt: metricTimes)
+                    if ledger != nil { await AccountAnalytics.repairLedgerBoosts(in: &next, storage: storage) }
                     return (next, fresh)
                 }.value
             }
@@ -1149,8 +1153,8 @@ private struct FirstSetupCredentialError: LocalizedError {
         // Coalesce a busy polling cycle into one notification; every event remains
         // inspectable in Activity. Initial import produces no events.
         let content = UNMutableNotificationContent()
-        content.title = events.count == 1 ? events[0].title : "\(events.count) MakerWorld updates"
-        content.body = events.count == 1 ? events[0].detail : events.prefix(3).map { "\($0.title): \($0.detail)" }.joined(separator: "\n")
+        content.title = events.count == 1 ? events[0].notificationTitle : "\(events.count) MakerWorld updates"
+        content.body = events.count == 1 ? events[0].notificationDetail : events.prefix(3).map { "\($0.notificationTitle): \($0.notificationDetail)" }.joined(separator: "\n")
         content.sound = .default
         let activityIDs = events.map(\.id).sorted()
         content.userInfo[ActivityAlerts.requestActivityIDsKey] = activityIDs

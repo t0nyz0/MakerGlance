@@ -28,7 +28,7 @@ public struct ModelBadgeCopy: Equatable, Sendable {
         }
     }
 
-    private static func amount(_ value: Int, metric: Metric) -> String {
+    public static func amount(_ value: Int, metric: Metric) -> String {
         let singular = value == 1 || value == -1
         let units: String = switch metric {
         case .likes: singular ? "like" : "likes"
