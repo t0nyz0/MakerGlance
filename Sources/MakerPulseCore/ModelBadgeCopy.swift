@@ -6,30 +6,38 @@ public struct ModelBadgeCopy: Equatable, Sendable {
     public let scopedTotal: String
     public let latest: String?
     public let compactLatest: String?
+    public let latestOnly: String?
     public let accessibility: String
 
-    public init(metric: Metric, delta: Int, period: String, fresh: LatestMetricIncrease?) {
-        let units: String = switch metric {
-        case .likes: absIfOne(delta) ? "like" : "likes"
-        case .downloads: absIfOne(delta) ? "download" : "downloads"
-        case .prints: absIfOne(delta) ? "print" : "prints"
-        case .boosts: absIfOne(delta) ? "boost" : "boosts"
-        case .collections: absIfOne(delta) ? "save" : "saves"
-        case .followers: absIfOne(delta) ? "follower" : "followers"
-        }
-        let amount = delta > 0 ? "+\(delta.formatted())" : delta.formatted()
-        total = "\(amount) \(units)"
+    public init(metric: Metric, delta: Int?, period: String, fresh: LatestMetricIncrease?) {
+        total = delta.map { Self.amount($0, metric: metric) } ?? "\(metric.title) unavailable"
         scopedTotal = period == ModelActivityWindow.today.title ? "\(total) today" : "\(total) · \(period)"
+        let summary = delta == nil ? "\(period) comparison unavailable." : "\(period): \(total)."
         if let fresh, fresh.delta > 0 {
             latest = "+\(fresh.delta.formatted()) since last check"
             compactLatest = "+\(fresh.delta.formatted()) last check"
-            accessibility = "\(period): \(total). +\(fresh.delta.formatted()) since last comparable check."
+            let increase = Self.amount(fresh.delta, metric: metric)
+            latestOnly = (delta ?? 0) == 0 ? "\(increase) since last check" : nil
+            let spoken = delta == nil ? increase : "+\(fresh.delta.formatted())"
+            accessibility = "\(summary) \(spoken) since last comparable check."
         } else {
             latest = nil
             compactLatest = nil
-            accessibility = "\(period): \(total)."
+            latestOnly = nil
+            accessibility = summary
         }
     }
-}
 
-private func absIfOne(_ value: Int) -> Bool { value == 1 || value == -1 }
+    private static func amount(_ value: Int, metric: Metric) -> String {
+        let singular = value == 1 || value == -1
+        let units: String = switch metric {
+        case .likes: singular ? "like" : "likes"
+        case .downloads: singular ? "download" : "downloads"
+        case .prints: singular ? "print" : "prints"
+        case .boosts: singular ? "boost" : "boosts"
+        case .collections: singular ? "save" : "saves"
+        case .followers: singular ? "follower" : "followers"
+        }
+        return "\(value > 0 ? "+" : "")\(value.formatted()) \(units)"
+    }
+}

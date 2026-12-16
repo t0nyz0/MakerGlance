@@ -33,12 +33,16 @@ struct DashboardView: View {
     }
     func performance(columns: Int) -> some View {
         let interval = performancePeriod.interval(now: Date())
-        let observations = Dictionary(uniqueKeysWithValues: Metric.allCases.compactMap { metric -> (Metric, PerformanceObservation)? in
-            guard let interval else { return nil }
-            return (metric, performancePeriod == .lastCalendarMonth
-                ? ProfilePerformance.calendarMonthTotal(metric: metric, report: model.state.creatorReport, interval: interval)
-                : ProfilePerformance.netChange(metric: metric, samples: model.performanceSamples, interval: interval))
-        })
+        let observations: [Metric: PerformanceObservation]
+        if let interval, performancePeriod == .lastCalendarMonth {
+            observations = Dictionary(uniqueKeysWithValues: Metric.allCases.map { metric in
+                (metric, ProfilePerformance.calendarMonthTotal(metric: metric, report: model.state.creatorReport, interval: interval))
+            })
+        } else if let interval {
+            observations = ProfilePerformance.netChanges(samples: model.performanceSamples, interval: interval)
+        } else {
+            observations = [:]
+        }
         return VStack(alignment: .leading, spacing: 16) {
             (textScale > 1.2 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12)) : AnyLayout(HStackLayout(spacing: 12))) {
                 Text(performancePeriod == .lifetime ? "Lifetime performance" : "Performance").appFont(size: 16, weight: .semibold)
@@ -122,15 +126,16 @@ struct DashboardModelRow: View {
     let item: ObservedModelActivity
     let window: ModelActivityWindow
     var design: Design { item.design }
-    var overlayMetrics: [Metric] { ModelActivity.badgeMetrics(for: item.deltas) }
     var body: some View {
+        let fresh = model.latestModelIncreases[design.id] ?? [:]
+        let overlayMetrics = ModelActivity.badgeMetrics(for: item.deltas, fresh: fresh)
         Button { model.selectedModel = design } label: {
             VStack(alignment: .leading, spacing: 0) {
                 ModelCardArtwork(cover: design.cover) {
                     ForEach(overlayMetrics) { metric in
-                        if let delta = item.deltas[metric] { ModelGrowthBadge(metric: metric, delta: delta, fresh: model.latestModelIncreases[design.id]?[metric], period: window.title) }
+                        ModelGrowthBadge(metric: metric, delta: item.deltas[metric], fresh: fresh[metric], period: window.title)
                     }
-                    if item.changedMetrics.isEmpty {
+                    if overlayMetrics.isEmpty {
                         Label(item.lastActivityAt != nil ? "New activity" : item.hasComparison ? "No observed change" : item.baselineDate == nil ? "Awaiting observation" : "Baseline captured", systemImage: item.lastActivityAt != nil ? "waveform.path" : "clock")
                             .appFont(size: 11, weight: .semibold).padding(.horizontal, 10).padding(.vertical, 7).foregroundStyle(.white).background(Color.black.opacity(0.82), in: Capsule())
                     }
@@ -158,18 +163,23 @@ struct DashboardModelRow: View {
 
 struct ModelGrowthBadge: View {
     let metric: Metric
-    let delta: Int
+    let delta: Int?
     var fresh: LatestMetricIncrease? = nil
     var period = "Today"
     private var copy: ModelBadgeCopy { ModelBadgeCopy(metric: metric, delta: delta, period: period, fresh: fresh) }
-    var printIncrease: Bool { metric == .prints && delta > 0 }
-    private var symbol: String { printIncrease ? "printer.fill" : delta > 0 ? "arrow.up.right" : "arrow.down.right" }
+    var printIncrease: Bool { metric == .prints && (delta ?? 0) > 0 }
+    private var symbol: String { printIncrease ? "printer.fill" : (delta ?? 0) > 0 ? "arrow.up.right" : "arrow.down.right" }
     private var baseFill: Color { printIncrease ? Palette.printPill : Palette.freshPillBase }
     private let edge = Color(red: 0.47, green: 0.72, blue: 1)
 
     var body: some View {
         Group {
-            if let latest = copy.latest {
+            if let latestOnly = copy.latestOnly {
+                Label(latestOnly, systemImage: "arrow.up.right")
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 9).padding(.vertical, 6)
+                    .background(Palette.freshPill, in: RoundedRectangle(cornerRadius: 12))
+            } else if let latest = copy.latest {
                 ViewThatFits(in: .horizontal) {
                     inlinePill(latest, inset: 8)
                     if let compact = copy.compactLatest {

@@ -4,8 +4,8 @@
 <p align="center">Your MakerWorld creator workspace, at home on the Mac.</p>
 <!-- verified-badges:start -->
 <p align="center">
-<a href="#build--try-it"><img src="docs/media/badges/version.svg" alt="source: v3.9.11"></a>
-<a href="docs/LOCAL_VALIDATION.json"><img src="docs/media/badges/tests.svg" alt="local tests: 299 passing"></a>
+<a href="#build--try-it"><img src="docs/media/badges/version.svg" alt="source: v3.9.12"></a>
+<a href="docs/LOCAL_VALIDATION.json"><img src="docs/media/badges/tests.svg" alt="local tests: 362 passing"></a>
 <a href="docs/LOCAL_VALIDATION.json"><img src="docs/media/badges/build.svg" alt="local build: verified"></a>
 <a href="#build--try-it"><img src="docs/media/badges/macos.svg" alt="macOS: 14.0 target"></a>
 <a href="Package.swift"><img src="docs/media/badges/swift.svg" alt="Swift: 6"></a>
@@ -73,6 +73,8 @@ All images below show **real native app views with fictional offline observation
   <img src="docs/media/print-check.gif" alt="Three fictional checks: violet daily print growth, one more print in a blue segment labeled since last check, and the same daily total after the blue segment clears">
 </picture>
 
+A gain since the last check can appear by itself when the day just started or a recent increase offsets an earlier drop.
+
 **The two-tone badge separates the period total from the latest gain.** The left side shows growth for Today, 24 hours or 7 days. The blue side shows what increased since the last successful comparable check. On an unchanged check, the blue side clears and the period total stays. Print growth keeps its violet styling. Hover for both check times.
 
 [Static view](docs/media/print-check-poster.png). This guided demo replays fictional observations through the real comparison logic; it is not a live service recording. First imports and failed checks never manufacture growth.
@@ -120,7 +122,7 @@ All models, including newly discovered ones, start watched. The Models page offe
 
 A valid session can load exposed comments, replies, mentions and other supported account activity, points, wallet observations and Creator Center reports. Marking activity read changes this app's local state only.
 
-MakerGlance 3.9.5 adds **Direct messages** in Settings with a separate connection and alert switch. Connecting may sign another MakerWorld chat client out. Message bodies and sender names are not saved or included in alerts; the first sync stays quiet and expired chat connections require an explicit reconnect. [Details and limits](docs/DIRECT_MESSAGES.md).
+In Settings, **Direct messages** has its own connection and alert switch. Connecting may sign another MakerWorld chat client out. Message bodies and sender names are not saved or included in alerts; the first sync stays quiet and expired chat connections require an explicit reconnect. [Details and limits](docs/DIRECT_MESSAGES.md).
 
 Regular points, exclusive points, the server cash-redemption estimate, ready-to-transfer wallet cash and pending income stay distinct, preserving currency and decimal precision. Point activity shows supplied incentive reasons, model context and boost donors where exposed. Balance changes are reconciled with supporting ledger entries; ambiguous or delayed details remain pending rather than guessed. There are no redemption, withdrawal or transfer actions.
 

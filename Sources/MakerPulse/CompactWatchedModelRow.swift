@@ -60,6 +60,7 @@ struct CompactWatchedModelRow: View {
     func metricCell(_ metric: Metric) -> some View {
         let delta = item.deltas[metric]
         let fresh = model.latestModelIncreases[design.id]?[metric]
+        let description = metricDescription(metric, delta: delta, fresh: fresh)
         let printIncrease = metric == .prints && (delta ?? 0) > 0
         let color = printIncrease ? Palette.metric(.prints) : (delta ?? 0) > 0 ? Palette.positive : (delta ?? 0) < 0 ? Palette.negative : Palette.secondaryText
         return HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -77,17 +78,16 @@ struct CompactWatchedModelRow: View {
                     Text(delta > 0 ? "+\(delta.formatted())" : delta.formatted()).foregroundStyle(color)
                 } else { Text("—").foregroundStyle(Palette.secondaryText) }
                 }
-                if fresh != nil { Text("NEW").appFont(size: 9, weight: .bold).padding(.horizontal, 4).padding(.vertical, 1).foregroundStyle(.white).background(Palette.freshPill, in: Capsule()) }
+                if (fresh?.delta ?? 0) > 0 { Text("NEW").appFont(size: 9, weight: .bold).padding(.horizontal, 4).padding(.vertical, 1).foregroundStyle(.white).background(Palette.freshPill, in: Capsule()) }
             }.appFont(size: 11, weight: .medium).monospacedDigit().foregroundStyle(color)
                 .frame(minWidth: 46 * max(1, textScale), alignment: .trailing)
         }.padding(.horizontal, 3).padding(.vertical, 2).frame(maxWidth: .infinity, alignment: .leading)
             .background(printIncrease ? Palette.metric(.prints).opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 7))
-            .help(metricDescription(metric, delta: delta, fresh: fresh))
-            .accessibilityElement(children: .ignore).accessibilityLabel(metricDescription(metric, delta: delta, fresh: fresh))
+            .help(description)
+            .accessibilityElement(children: .ignore).accessibilityLabel(description)
     }
     func metricDescription(_ metric: Metric, delta: Int?, fresh: LatestMetricIncrease?) -> String {
         let total = "\(metric.title). Lifetime \(design.counts[metric].map { $0.formatted() } ?? "unavailable"). "
-        guard let delta else { return total + "\(window.title) comparison unavailable." }
         return total + ModelGrowthBadge(metric: metric, delta: delta, fresh: fresh, period: window.title).tooltip
     }
     var activity: some View {

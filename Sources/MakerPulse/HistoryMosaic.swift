@@ -7,6 +7,13 @@ struct HistoryMosaic: View {
     let samples: [Sample]
     var metrics: [Metric] = Metric.allCases
     var compact = false
+    var title = "Profile history"
+
+    static func model(samples: [Sample]) -> HistoryMosaic {
+        HistoryMosaic(samples: samples, metrics: [.likes, .downloads, .prints, .boosts, .collections],
+                      title: "Model history")
+    }
+
     @State private var range: HistoryRange = .week
     @State private var now = Date()
     var interval: DateInterval { DateInterval(start: now.addingTimeInterval(-Double(range.rawValue) * 86400), end: now) }
@@ -15,9 +22,10 @@ struct HistoryMosaic: View {
         return DateInterval(start: min(first, now.addingTimeInterval(-60)), end: now)
     }
     var body: some View {
+        let axis = self.axis
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                StudioSectionHeading(title: compact ? "History at a glance" : "Profile history", subtitle: "All metrics · one observed timeline")
+                StudioSectionHeading(title: compact ? "History at a glance" : title, subtitle: "All metrics · one observed timeline")
                 Spacer(minLength: 12)
                 Picker("History date range", selection: $range) { ForEach(HistoryRange.allCases) { Text($0.title).tag($0) } }.pickerStyle(.segmented).labelsHidden().frame(width: 210)
             }
@@ -80,7 +88,6 @@ struct MiniHistoryChart: View {
         let lower = low >= 0 ? max(0, floor(low - padding)) : floor(low - padding)
         return lower...max(lower + 1, ceil(high + padding))
     }
-    var ticks: [Double] { Array(Set([bounds.lowerBound, ((bounds.lowerBound + bounds.upperBound) / 2).rounded(), bounds.upperBound])).sorted() }
     var axisFormat: Date.FormatStyle {
         var format = daily || interval.duration > 48 * 3600 ? Date.FormatStyle.dateTime.month(.abbreviated).day() : Date.FormatStyle.dateTime.hour().minute()
         format.timeZone = daily ? CreatorPeriod.calendar.timeZone : .autoupdatingCurrent
@@ -110,11 +117,14 @@ struct MiniHistoryChart: View {
         }
     }
     func plot(height: CGFloat) -> some View {
-        Chart {
+        let scale = bounds
+        let middle = ((scale.lowerBound + scale.upperBound) / 2).rounded()
+        let ticks = Array(Set([scale.lowerBound, middle, scale.upperBound])).sorted()
+        return Chart {
             ForEach(points) { point in
                 if daily { BarMark(x: .value("UTC day", point.date, unit: .day, calendar: CreatorPeriod.calendar), y: .value(title, NSDecimalNumber(decimal: point.value).doubleValue)).foregroundStyle(color.gradient) }
                 else {
-                    AreaMark(x: .value("Observed", point.date), yStart: .value("Scale baseline", bounds.lowerBound), yEnd: .value(title, NSDecimalNumber(decimal: point.value).doubleValue))
+                    AreaMark(x: .value("Observed", point.date), yStart: .value("Scale baseline", scale.lowerBound), yEnd: .value(title, NSDecimalNumber(decimal: point.value).doubleValue))
                         .foregroundStyle(LinearGradient(colors: [color.opacity(0.13), color.opacity(0.015)], startPoint: .top, endPoint: .bottom)).interpolationMethod(.linear)
                     LineMark(x: .value("Observed", point.date), y: .value(title, NSDecimalNumber(decimal: point.value).doubleValue)).foregroundStyle(color).lineStyle(StrokeStyle(lineWidth: 2.25)).interpolationMethod(.linear)
                 }
@@ -123,7 +133,7 @@ struct MiniHistoryChart: View {
                 RuleMark(x: .value("Selected", selected.date)).foregroundStyle(.secondary.opacity(0.4))
                     .annotation(position: .top, alignment: .leading) { VStack(alignment: .leading, spacing: 3) { Text(DisplayNumber.decimal(selected.value)).fontWeight(.semibold); Text(dateText(selected.date)).foregroundStyle(Palette.secondaryText) }.appFont(size: 12).padding(7).background(Palette.surface, in: RoundedRectangle(cornerRadius: 6)) }
             }
-        }.chartXScale(domain: interval.start...interval.end).chartYScale(domain: bounds)
+        }.chartXScale(domain: interval.start...interval.end).chartYScale(domain: scale)
             .chartYAxis { AxisMarks(position: .leading, values: ticks) { _ in AxisGridLine().foregroundStyle(Palette.line.opacity(0.6)); AxisValueLabel().foregroundStyle(Palette.secondaryText).font(AppTypography.font(size: 12, scale: textScale)) } }
             .chartXAxis { AxisMarks(values: .automatic(desiredCount: 3)) { _ in AxisValueLabel(format: axisFormat).foregroundStyle(Palette.secondaryText).font(AppTypography.font(size: 12, scale: textScale)) } }
             .chartOverlay { proxy in

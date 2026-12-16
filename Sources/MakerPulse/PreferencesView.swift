@@ -38,10 +38,10 @@ struct PreferencesView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 6) {
                             Label("Images", systemImage: "photo").appFont(.headline)
-                            Text("Images retry automatically after a connection failure. Refresh also retries missing images.").appFont(size: 12).foregroundStyle(Palette.secondaryText)
+                            Text("Connection failures retry automatically. Reload images fetches fresh copies, including cached images.").appFont(size: 12).foregroundStyle(Palette.secondaryText)
                         }
                         Spacer()
-                        Button("Reload images") { ImageRefresh.shared.retry() }
+                        Button("Reload images") { ImageRefresh.shared.reload() }
                     }
                 }
                 Surface {
@@ -76,7 +76,7 @@ struct PreferencesView: View {
                         }.disabled(!model.libraryAvailable)
                         if let pollingError { Text(pollingError).appFont(size: 12).foregroundStyle(Palette.negative) }
                         if let next = model.nextRefreshDate { Text("Next automatic check around \(next.formatted(date: .omitted, time: .shortened)) · brief pacing jitter avoids request bursts").appFont(size: 12).foregroundStyle(Palette.secondaryText) }
-                        DisclosureGroup("How background monitoring works") { Text("Followers are checked hourly, or whenever you click Refresh. Requests are paced and backed off after rate limits. Monitoring continues when the window is closed, while MakerGlance is running; quitting or sleeping this Mac pauses checks. These are local notifications, not server push.").appFont(size: 12).foregroundStyle(Palette.secondaryText).padding(.top, 8) }.appFont(size: 12).foregroundStyle(Palette.secondaryText).fixedSize(horizontal: false, vertical: true)
+                        DisclosureGroup("How background monitoring works") { Text("Followers are checked on the first poll after an hour or when you click Refresh. Requests are paced and backed off after rate limits. Monitoring continues when the window is closed, while MakerGlance is running; quitting or sleeping this Mac pauses checks. These are local notifications, not server push.").appFont(size: 12).foregroundStyle(Palette.secondaryText).padding(.top, 8) }.appFont(size: 12).foregroundStyle(Palette.secondaryText).fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 Surface {
@@ -134,8 +134,8 @@ struct PreferencesView: View {
                         Text(model.authenticationStatus).appFont(size: 12).foregroundStyle(Palette.secondaryText)
                         if model.privateSyncing { Label("Session is saved. Inbox and rewards are loading in the background…", systemImage: "arrow.triangle.2.circlepath").appFont(size: 12).foregroundStyle(Palette.accent) }
                         if let authMessage { Text(authMessage).appFont(size: 12).foregroundStyle(Palette.secondaryText).textSelection(.enabled) }
-                        Button("Remove saved session", role: .destructive) { Task { await model.disconnect() } }
-                    }.disabled(authenticating || model.accountOperationInProgress || model.restoringSession || model.isDemo)
+                        Button("Remove saved session", role: .destructive) { model.removeCredentials(directMessagesOnly: false) }
+                    }.disabled(authenticating || model.accountOperationInProgress || model.restoringSession || model.isDemo || model.removingCredentials)
                 }
                 Surface {
                     VStack(alignment: .leading, spacing: 14) {
@@ -145,13 +145,13 @@ struct PreferencesView: View {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
                                 Button(model.directMessagesConnected ? "Reconnect direct messages" : "Connect direct messages") { Task { await model.connectDirectMessages() } }
-                                    .disabled(!model.accountSessionAvailable || model.accountOperationInProgress || model.isRefreshing || model.restoringSession || model.isDemo || model.isolatedQA || model.removingDirectMessageCredential)
+                                    .disabled(!model.accountSessionAvailable || model.accountOperationInProgress || model.isRefreshing || model.restoringSession || model.isDemo || model.isolatedQA || model.removingCredentials)
                                 if model.connectingDirectMessages { ProgressView().controlSize(.small) }
                             }
                             if model.canRemoveSavedDirectMessageCredential {
                                 Button("Remove saved direct-message credential", role: .destructive) {
-                                    Task { await model.disconnectDirectMessages() }
-                                }.disabled(model.removingDirectMessageCredential)
+                                    model.removeCredentials(directMessagesOnly: true)
+                                }.disabled(model.removingCredentials || model.accountOperationInProgress || model.restoringSession)
                             }
                             Link("Open MakerWorld messages ↗", destination: URL(string: "https://makerworld.com/en/my/message")!)
                         }

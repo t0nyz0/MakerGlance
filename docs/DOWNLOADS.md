@@ -2,7 +2,7 @@
 
 Download the Apple Silicon ZIP or DMG and read the release notes on [GitHub Releases](https://github.com/t0nyz0/MakerGlance/releases/latest).
 
-Version 3.9.11, build 39 separates model growth for the selected period from gains found in the latest comparable check. The two-tone badge appears in Dashboard and Models, and keeps the existing violet treatment for print growth.
+Version 3.9.12, build 40 speeds up charts and background checks. It restores private updates after a temporary connection problem, improves boost and reward alerts, and keeps the latest gain visible when today’s total is unchanged.
 
 The build targets **Apple Silicon (arm64), macOS 14 or later**. Intel is not included. Testing used Apple Silicon on the current macOS; the oldest target has not been exercised.
 

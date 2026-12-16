@@ -40,7 +40,7 @@ public enum ImageURLPolicy {
     public static func thumbnail(_ raw: String?, pixelWidth: Int = 480) -> URL? {
         guard let original = original(raw), var url = URLComponents(url: original, resolvingAgainstBaseURL: false), let host = url.host else { return nil }
         // Signed print-history URLs must remain byte-for-byte unchanged.
-        if host == printCoverHost { return original }
+        if host.lowercased() == printCoverHost { return original }
         var query = url.queryItems ?? []
         if !query.contains(where: { $0.name == "x-oss-process" }) {
             let format = url.path.lowercased().hasSuffix(".gif") ? "png" : "webp"

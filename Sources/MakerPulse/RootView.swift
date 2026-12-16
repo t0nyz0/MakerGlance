@@ -82,7 +82,7 @@ struct RootView: View {
             }.background(Palette.canvas)
         }.frame(width: bounds.size.width, height: bounds.size.height)
         }
-        .sheet(item: $model.selectedModel) { design in ModelDetailView(design: model.state.models.first { $0.id == design.id } ?? design).environmentObject(model) }
+        .sheet(item: $model.selectedModel) { design in ModelDetailView(design: model.state.models.first { $0.id == design.id } ?? design).id(design.id).environmentObject(model) }
         .preferredColorScheme(model.effectiveColorScheme)
         .background(NativeControlTypography(scale: textScale, refreshID: model.destination.rawValue + model.analyticsSection.rawValue).allowsHitTesting(false))
         .background(MainWindowActivityObserver(model: model).allowsHitTesting(false))

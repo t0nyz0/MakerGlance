@@ -2,6 +2,27 @@ import SwiftUI
 import Charts
 import MakerPulseCore
 
+struct BalanceVerificationLabel: View {
+    let account: AccountState?
+    let metric: RewardMetric
+    var compact = false
+
+    var body: some View {
+        if let account, account.balance?.balance[metric] != nil {
+            Group {
+                if let date = account.balanceDates[metric] {
+                    let older = account.isOlderObservation(metric)
+                    let today = Calendar.autoupdatingCurrent.isDateInToday(date)
+                    let stamp = date.formatted(date: compact && today ? .omitted : .abbreviated, time: .shortened)
+                    Text("Verified \(stamp)\(older ? " · older observation" : "")")
+                } else {
+                    Text("Verification time unavailable")
+                }
+            }.appFont(size: compact ? 11 : 12).foregroundStyle(Palette.secondaryText)
+        }
+    }
+}
+
 struct RewardsView: View {
     @Environment(\.appTextScale) private var textScale
     @EnvironmentObject var model: AppModel
@@ -32,9 +53,7 @@ struct RewardsView: View {
                                 Text(format(balance?[value], metric: value)).appFont(size: 27, weight: .semibold, design: .default).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
                                     .foregroundStyle(value == .cashEstimate && balance?[value] != nil ? Palette.positive : .primary)
                                 Text(balance?[value] == nil ? "Unavailable until verified" : value.isCash ? balance?.currency(for: value) ?? "Currency unavailable" : "points · exact decimal precision").appFont(size: 12).foregroundStyle(Palette.secondaryText)
-                                if let date = model.state.account?.balanceDates[value] {
-                                    Text("Verified \(date.formatted(date: .abbreviated, time: .shortened))\(date != model.state.account?.balance?.date ? " · older observation" : "")").appFont(size: 12).foregroundStyle(Palette.secondaryText)
-                                }
+                                BalanceVerificationLabel(account: model.state.account, metric: value)
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }

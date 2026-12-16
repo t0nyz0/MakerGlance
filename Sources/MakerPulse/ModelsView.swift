@@ -29,6 +29,7 @@ struct ModelsView: View {
         }
     }
     var body: some View {
+        let designs = self.designs
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 HStack(alignment: .top) {
@@ -63,18 +64,23 @@ struct ModelCard: View {
     @EnvironmentObject var model: AppModel
     let design: Design
     var watched: Bool { model.state.watches[design.id]?.enabled ?? true }
-    var deltas: [Metric: Int] { Dictionary(uniqueKeysWithValues: ModelActivity.metrics.compactMap { metric in model.dayGrowth(for: design, metric: metric).value.map { (metric, $0) } }) }
     var body: some View {
+        let deltas = Dictionary(uniqueKeysWithValues: ModelActivity.metrics.compactMap { metric in
+            model.dayGrowth(for: design, metric: metric).value.map { (metric, $0) }
+        })
+        let fresh = model.latestModelIncreases[design.id] ?? [:]
+        let metrics = ModelActivity.badgeMetrics(for: deltas, increasesOnly: true, fresh: fresh)
         VStack(alignment: .leading, spacing: 0) {
             Button { model.selectedModel = design } label: {
                 ModelCardArtwork(cover: design.cover) {
-                    ForEach(ModelActivity.badgeMetrics(for: deltas, increasesOnly: true)) { metric in
-                        if let growth = deltas[metric] {
-                            ModelGrowthBadge(metric: metric, delta: growth, fresh: model.latestModelIncreases[design.id]?[metric])
-                        }
+                    ForEach(metrics) { metric in
+                        ModelGrowthBadge(metric: metric, delta: deltas[metric], fresh: fresh[metric])
                     }
                 }
             }.buttonStyle(.plain).accessibilityLabel("View \(design.title)")
+                .accessibilityValue(metrics.map { metric in
+                    ModelBadgeCopy(metric: metric, delta: deltas[metric], period: "Today", fresh: fresh[metric]).accessibility
+                }.joined(separator: " "))
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .top, spacing: 10) {
                     Button { model.selectedModel = design } label: { Text(design.title).appFont(size: 15, weight: .semibold).foregroundStyle(.primary).lineLimit(2).frame(maxWidth: .infinity, minHeight: 38, alignment: .topLeading) }.buttonStyle(.plain)
@@ -99,6 +105,8 @@ struct ModelDetailView: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) var dismiss
     let design: Design
+    @State private var chart: [Sample]?
+    @State private var chartError: String?
     var body: some View {
         VStack(spacing: 0) {
             HStack { Text("Model insights").appFont(.headline); Spacer(); Link("Open in MakerWorld ↗", destination: URL(string: "https://makerworld.com/en/models/\(design.id)")!).appFont(size: 12).disabled(model.isDemo); Button { dismiss() } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Palette.secondaryText) }.buttonStyle(.plain).accessibilityLabel("Close model insights") }.padding(20)
@@ -115,7 +123,25 @@ struct ModelDetailView: View {
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 150 * max(1, textScale)))], spacing: 12) { ForEach([Metric.likes, .downloads, .prints, .boosts, .collections]) { MetricCard(metric: $0, value: design.counts[$0], growth: model.dayGrowth(for: design, metric: $0)) } }
-                    HistoryMosaic(samples: model.histories["model:\(design.id)"] ?? [], metrics: [.likes, .downloads, .prints, .boosts, .collections])
+                    Group {
+                        if let chart {
+                            HistoryMosaic.model(samples: chart)
+                        } else if chartError == nil {
+                            ProgressView("Loading model history…")
+                        }
+                        if let chartError { Text(chartError).foregroundStyle(.secondary) }
+                    }
+                    .task(id: model.state.lastModelSync) {
+                        do {
+                            let samples = try await model.modelHistory(for: design.id)
+                            guard !Task.isCancelled else { return }
+                            chart = samples
+                            chartError = nil
+                        } catch {
+                            guard !Task.isCancelled else { return }
+                            chartError = "Could not refresh this model’s charts. " + error.localizedDescription
+                        }
+                    }
                     Surface {
                         VStack(alignment: .leading, spacing: 14) {
                             Text("Alert preferences").appFont(.headline)

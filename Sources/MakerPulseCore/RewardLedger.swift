@@ -21,8 +21,64 @@ public struct RewardMatch: Sendable {
     public var rows: [RewardTransaction]
 }
 
+public extension AccountState {
+    /// Wallet data is fetched after points. Its timestamp may be later in the same refresh.
+    func isOlderObservation(_ metric: RewardMetric) -> Bool {
+        guard let date = balanceDates[metric], let balance else { return false }
+        return date < balance.date
+    }
+}
+
 public enum RewardLedger {
     public static let version = 2
+
+    private struct PendingNotice {
+        let index: Int
+        let activity: Activity
+        let due: Date
+    }
+
+    /// Eligibility is shared by retries, the local deadline timer and delivery.
+    /// Dismissed, evicted and read rows still allow later historical reconciliation.
+    private static func pending(in state: LibraryState, at now: Date) -> [PendingNotice] {
+        guard let account = state.account, let changes = account.rewardChanges,
+              changes.contains(where: { !$0.notificationIssued }) else { return [] }
+        let unread = Dictionary(state.activity.lazy.filter { !$0.isRead && $0.id.hasPrefix("balance:") }
+            .map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return changes.indices.compactMap { index in
+            let change = changes[index]
+            guard !change.notificationIssued, !change.metric.isCash,
+                  account.preferences.balanceNotifications.contains(change.metric),
+                  now.timeIntervalSince(change.end) <= 86400,
+                  state.dismissedActivityIDs?.contains(change.activityID) != true,
+                  let activity = unread[change.activityID] else { return nil }
+            let due = change.matchedIDs.isEmpty ? change.end.addingTimeInterval(1800) : change.end
+            return PendingNotice(index: index, activity: activity, due: due)
+        }
+    }
+
+    public static func shouldRetry(in state: LibraryState, at now: Date) -> Bool {
+        if let last = state.account?.lastTransactionSync, now.timeIntervalSince(last) < 300 { return false }
+        return pending(in: state, at: now).contains { $0.due > now && $0.activity.date <= now }
+    }
+
+    public static func nextNotificationDate(in state: LibraryState, at now: Date) -> Date? {
+        pending(in: state, at: now).map(\.due).min()
+    }
+
+    /// Claim due alerts in the same persisted state update that returns them.
+    /// An hourly or daily network poll need not run for the fallback to fire.
+    public static func issueDueNotifications(in state: inout LibraryState, at now: Date) -> [Activity] {
+        guard var changes = state.account?.rewardChanges, changes.contains(where: { !$0.notificationIssued }) else { return [] }
+        let notices = pending(in: state, at: now)
+        let waiting = Set(notices.lazy.filter { $0.due > now }.map(\.index))
+        for index in changes.indices where !changes[index].notificationIssued && !waiting.contains(index) {
+            changes[index].notificationIssued = true
+        }
+        state.account?.rewardChanges = changes
+        return notices.compactMap { $0.due <= now ? $0.activity : nil }
+    }
+
     public static func match(metric: RewardMetric, delta: Decimal, rows: [RewardTransaction]) -> RewardMatch {
         guard !metric.isCash else { return RewardMatch(matched: false, text: "Reason unavailable from the verified wallet data.", rows: []) }
         let relevant = rows.filter { $0.change(for: metric) != 0 }
@@ -49,19 +105,27 @@ public enum RewardLedger {
         }
         return reason
     }
-    private static func enriched(_ transaction: RewardTransaction, state: LibraryState) -> RewardTransaction {
-        var row = transaction, media = row.presentation ?? ActivityPresentation()
-        if let design = state.models.first(where: { $0.id == row.modelID }) {
-            media.modelTitle = media.modelTitle ?? design.title; media.modelCover = media.modelCover ?? design.cover
+    private static func enrich(_ account: inout AccountState, from state: LibraryState) {
+        guard !account.transactions.isEmpty else { return }
+        let designs = Dictionary(state.models.lazy.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let followers = Dictionary(state.followers.lazy.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var actors: [String: ActivityPresentation] = [:]
+        for event in account.events {
+            if let media = event.presentation, let id = media.actorID, actors[id] == nil { actors[id] = media }
         }
-        if let id = media.actorID {
-            let event = state.account?.events.first { $0.presentation?.actorID == id }?.presentation
-            let follower = state.followers.first { $0.id == id }
-            media.actorAvatar = media.actorAvatar ?? event?.actorAvatar ?? follower?.avatar
-            media.actorName = media.actorName ?? event?.actorName ?? follower?.name
-            media.actorHandle = media.actorHandle ?? event?.actorHandle ?? follower?.handle
+        for index in account.transactions.indices {
+            var media = account.transactions[index].presentation ?? ActivityPresentation()
+            if let id = account.transactions[index].modelID, let design = designs[id] {
+                media.modelTitle = media.modelTitle ?? design.title; media.modelCover = media.modelCover ?? design.cover
+            }
+            if let id = media.actorID {
+                let event = actors[id], follower = followers[id]
+                media.actorAvatar = media.actorAvatar ?? event?.actorAvatar ?? follower?.avatar
+                media.actorName = media.actorName ?? event?.actorName ?? follower?.name
+                media.actorHandle = media.actorHandle ?? event?.actorHandle ?? follower?.handle
+            }
+            if account.transactions[index].presentation != media { account.transactions[index].presentation = media }
         }
-        row.presentation = media; return row
     }
     // Link co-observed point rewards without assuming a cash conversion rate or
     // claiming that the estimate was posted to the wallet.
@@ -74,6 +138,34 @@ public enum RewardLedger {
         return delta
     }
     private static let estimateExplanation = "MakerWorld updated the cash redemption estimate. A related exclusive-point change could not be verified for this observation."
+
+    // One posting-time index per reconciliation keeps many historical changes
+    // from each scanning the entire ledger. Restore the original display order
+    // within each window so reason ordering and exact arithmetic stay stable.
+    private struct Postings {
+        let entries: [(date: Date, index: Int)]
+
+        init(_ rows: [RewardTransaction]) {
+            entries = rows.indices.compactMap { index in
+                // Earning time is unrelated to the posting date.
+                (rows[index].createdAt ?? rows[index].date).map { ($0, index) }
+            }.sorted { $0.0 < $1.0 }
+        }
+
+        func after(_ date: Date) -> Int {
+            var low = 0, high = entries.count
+            while low < high {
+                let mid = (low + high) / 2
+                if entries[mid].date <= date { low = mid + 1 } else { high = mid }
+            }
+            return low
+        }
+
+        func indices(for change: RewardChange) -> [Int] {
+            guard change.start < change.end else { return [] }
+            return entries[after(change.start)..<after(change.end)].map(\.index).sorted()
+        }
+    }
     // Quietly repair cached reasons/identities and older visible balance rows.
     // A cached server response is reparsed locally; no credentials or writes to
     // MakerWorld are involved. Old activity is never returned as a new alert.
@@ -92,13 +184,12 @@ public enum RewardLedger {
             }
             account.seenTransactionIDs.formUnion(account.transactions.map(\.id))
         }
-        state.account = account
-        account.transactions = account.transactions.map { enriched($0, state: state) }
         var changes = account.rewardChanges ?? []
+        var recorded = Set(changes.map(\.activityID))
         let samples = history.sorted { $0.date < $1.date }
         for index in state.activity.indices {
             let activity = state.activity[index]
-            guard activity.id.hasPrefix("balance:"), !changes.contains(where: { $0.activityID == activity.id }),
+            guard activity.id.hasPrefix("balance:"), recorded.insert(activity.id).inserted,
                 let metric = RewardMetric(rawValue: String(activity.id.split(separator: ":").dropFirst().first ?? "")), !metric.isCash || metric == .cashEstimate else { continue }
             if let current = samples.last(where: { abs($0.date.timeIntervalSince(activity.date)) < 0.1 }),
                let before = samples.last(where: { $0.date < current.date && $0.balance[metric] != nil }),
@@ -117,20 +208,23 @@ public enum RewardLedger {
     }
     @discardableResult private static func resolve(into state: inout LibraryState, at now: Date, allowNotifications: Bool) -> [Activity] {
         guard var account = state.account else { return [] }
-        account.transactions = account.transactions.map { enriched($0, state: state) }
+        enrich(&account, from: state)
         var changes = (account.rewardChanges ?? []).sorted { $0.end == $1.end ? $0.activityID < $1.activityID : $0.end < $1.end }
-        var claimed: [RewardMetric: Set<String>] = [:], alerts: [Activity] = []
+        let indices = Dictionary(state.activity.indices.map { (state.activity[$0].id, $0) }, uniquingKeysWith: { first, _ in first })
+        let postings = Postings(changes.isEmpty ? [] : account.transactions)
+        var claimed: [RewardMetric: Set<String>] = [:]
         for i in changes.indices {
-            guard let index = state.activity.firstIndex(where: { $0.id == changes[i].activityID }) else { continue }
+            guard let index = indices[changes[i].activityID] else {
+                changes[i].notificationIssued = true
+                continue
+            }
             let change = changes[i]
             let estimate = change.metric == .cashEstimate
-            let candidates = account.transactions.filter { row in
+            let candidates = postings.indices(for: change).compactMap { index -> RewardTransaction? in
+                let row = account.transactions[index]
                 guard (estimate || !(claimed[change.metric] ?? []).contains(row.id)),
-                    change.legacy || (row.firstObservedAt ?? .distantPast) > change.start else { return false }
-                // Prefer server record creation; use pointTime only when it is
-                // absent. Never use an incentive's earningTime as posting time.
-                guard let recorded = row.createdAt ?? row.date else { return false }
-                return recorded > change.start && recorded <= change.end
+                    change.legacy || (row.firstObservedAt ?? .distantPast) > change.start else { return nil }
+                return row
             }
             let result = estimate && change.relatedExclusiveDelta == nil
                 ? RewardMatch(matched: false, text: estimateExplanation, rows: [])
@@ -161,15 +255,10 @@ public enum RewardLedger {
                 }
             }
             state.activity[index].presentation = media
-            if allowNotifications, !change.notificationIssued {
-                let age = now.timeIntervalSince(change.end)
-                if !account.preferences.balanceNotifications.contains(change.metric) || age > 86400 { changes[i].notificationIssued = true }
-                else if result.matched || age >= 1800 {
-                    changes[i].notificationIssued = true; alerts.append(state.activity[index])
-                }
-            }
         }
-        account.rewardChanges = Array(changes.suffix(1000)); state.account = account; return alerts
+        account.rewardChanges = Array(changes.suffix(1000))
+        state.account = account
+        return allowNotifications ? issueDueNotifications(in: &state, at: now) : []
     }
     public static func ingest(_ balance: RewardBalance, transactions: [RewardTransaction]?, walletTransactions: [WalletTransaction]?, into state: inout LibraryState, at date: Date, ledgerObservedAt: Date? = nil, metricObservedAt: [RewardMetric: Date] = [:]) -> [Activity] {
         repair(&state, resolveChanges: false)
@@ -217,9 +306,10 @@ public enum RewardLedger {
             else if merged[metric] == nil { account.balanceDates[metric] = nil }
         }
         account.balance = BalanceSample(date: date, balance: merged); state.account = account
+        state.activity = Array(state.activity.prefix(1000))
         alerts += resolve(into: &state, at: ledgerObservedAt ?? date, allowNotifications: true)
         // Include newly enriched estimate details in this cycle's local banner.
         alerts = alerts.map { alert in state.activity.first(where: { $0.id == alert.id }) ?? alert }
-        state.activity = Array(state.activity.prefix(1000)); return alerts
+        return alerts
     }
 }

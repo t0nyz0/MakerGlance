@@ -30,6 +30,7 @@ public enum Analytics {
     public static func ingestModels(_ models: [Design], into state: inout LibraryState, at date: Date) -> [Activity] {
         var events: [Activity] = []
         let previousIDs = Set(state.models.map(\.id))
+        var inboxBoosts = InboxBoosts(in: state)
         for model in models {
             if state.watches[model.id] == nil { state.watches[model.id] = WatchRule() }
             let rule = state.watches[model.id] ?? WatchRule()
@@ -37,15 +38,35 @@ public enum Analytics {
                 guard let value = model.counts[metric] else { continue }
                 let key = "model:\(model.id):\(metric.rawValue)"
                 let old = state.highWater[key] ?? value
+                state.highWater[key] = max(old, value)
+                let observed = metric == .boosts ? inboxBoosts.consume(modelID: model.id, through: value) : [:]
                 if previousIDs.contains(model.id) && value > old && rule.enabled && rule.allows(metric) {
-                    let change = value - old
-                    events.append(Activity(id: "\(key):\(value)", date: date,
+                    var change = value - old
+                    var resultingCount = value
+                    if !observed.isEmpty {
+                        // Keep the inbox row's identity, read and dismissal state.
+                        for (count, id) in observed where old < count {
+                            change -= 1
+                            if let index = state.activity.firstIndex(where: { $0.id == id }) {
+                                let details = ActivityPresentation(modelTitle: model.title, modelCover: model.cover, metric: .boosts, delta: 1)
+                                state.activity[index].presentation = details.merging(state.activity[index].presentation)
+                            }
+                        }
+                        guard change > 0 else { continue }
+                        // A jump can include other boosts. Correlate the
+                        // remaining alert with the last unrepresented one.
+                        while observed[resultingCount] != nil { resultingCount -= 1 }
+                    }
+                    // Encode a multi-boost span once. This survives dismissal
+                    // without allocating one activity or ID per counter step.
+                    let result = metric == .boosts && change > 1 ? "\(old + 1)-\(resultingCount)" : String(resultingCount)
+                    events.append(Activity(id: "\(key):\(result)", date: date,
                         title: "+\(change.formatted()) \(metric.title.lowercased())", detail: model.title,
                         symbol: metric.symbol, modelID: model.id, presentation: ActivityPresentation(modelTitle: model.title, modelCover: model.cover, metric: metric, delta: change, originalTimestamp: false)))
                 }
-                state.highWater[key] = max(old, value)
             }
         }
+        if state.account?.eventsImported == true { state.account?.pendingInboxBoosts = inboxBoosts }
         state.models = models; state.lastModelSync = date
         return append(events, into: &state)
     }
@@ -94,23 +115,39 @@ public enum Analytics {
 public enum Pagination {
     public static func collect<T: Sendable & Identifiable>(limit: Int = 50, maxPages: Int = 500, confirmEndWithoutTotal: Bool = false,
         fetch: @Sendable (Int, Int) async throws -> Page<T>) async throws -> [T] where T.ID: Sendable {
+        try await scan(limit: limit, maxPages: maxPages, confirmEndWithoutTotal: confirmEndWithoutTotal, fetch: fetch).items
+    }
+
+    static func scan<T: Sendable & Identifiable>(limit: Int = 50, maxPages: Int = 500, confirmEndWithoutTotal: Bool,
+        stopEarly: @Sendable ([T], Int) -> Bool = { _, _ in false },
+        fetch: @Sendable (Int, Int) async throws -> Page<T>) async throws -> (items: [T], total: Int?, complete: Bool) where T.ID: Sendable {
         var output: [T] = []; var seen = Set<T.ID>(); var offset = 0; var expected: Int?
         for _ in 0..<maxPages {
             try Task.checkCancellation()
             let page = try await fetch(offset, limit)
-            if let total = page.total { expected = max(expected ?? 0, total) }
+            try Task.checkCancellation()
+            if let total = page.total {
+                guard total >= 0, expected == nil || expected == total else { throw PulseError.incomplete("changing API total") }
+                expected = total
+            }
             let fresh = page.items.filter { seen.insert($0.id).inserted }
             output.append(contentsOf: fresh)
+            if let expected, output.count > expected { throw PulseError.incomplete("API entry count") }
             if page.items.isEmpty {
                 if let expected, output.count < expected { throw PulseError.incomplete("API") }
-                return output
+                return (output, expected, true)
             }
             if fresh.isEmpty { throw PulseError.incomplete("repeating API page") }
             offset += page.items.count
-            if let expected, output.count >= expected { return output }
-            // A short follower page can reflect a server-side page cap. Require
-            // an empty terminal page when no total can prove the crawl complete.
-            if !confirmEndWithoutTotal && expected == nil && page.items.count < limit { return output }
+            if let expected {
+                if output.count == expected { return (output, expected, true) }
+                if offset == output.count, page.total != nil, stopEarly(output, expected) {
+                    return (output, expected, false)
+                }
+            }
+            // Short pages can reflect a lower server cap. For authoritative
+            // snapshots require an empty terminal page if no total was supplied.
+            if !confirmEndWithoutTotal && expected == nil && page.items.count < limit { return (output, nil, true) }
         }
         throw PulseError.incomplete("API page limit")
     }

@@ -52,21 +52,65 @@ public enum ProfilePerformance {
     /// Compares actual observations inside the requested window. No boundary
     /// interpolation, extrapolation, zero filling or gross-event inference.
     public static func netChange(metric: Metric, samples: [Sample], interval: DateInterval) -> PerformanceObservation {
-        var values: [Date: Int] = [:]
-        for sample in samples where sample.date >= interval.start && sample.date <= interval.end {
-            guard let count = sample.counts[metric] else { continue }
-            if let previous = values[sample.date], previous != count {
+        summarize(metrics: [metric], samples: samples, interval: interval)[0]
+    }
+
+    /// All six dashboard readings share the same pass over the raw history.
+    public static func netChanges(samples: [Sample], interval: DateInterval) -> [Metric: PerformanceObservation] {
+        let metrics = Metric.allCases
+        return Dictionary(uniqueKeysWithValues: zip(metrics, summarize(metrics: metrics, samples: samples, interval: interval)))
+    }
+
+    private static func summarize(metrics: [Metric], samples: [Sample], interval: DateInterval) -> [PerformanceObservation] {
+        // SQLite returns chronological rows. Only sort if another source has
+        // supplied out-of-order samples, keeping duplicate timestamps adjacent.
+        let ordered = samples.indices.dropFirst().contains { samples[$0].date < samples[$0 - 1].date }
+            ? samples.sorted { $0.date < $1.date } : samples
+        var changes = Array(repeating: Change(), count: metrics.count)
+        for sample in ordered where sample.date >= interval.start && sample.date <= interval.end {
+            for i in metrics.indices {
+                if let count = sample.counts[metrics[i]] {
+                    changes[i].record(count, at: sample.date)
+                }
+            }
+        }
+        return changes.map { $0.observation(in: interval) }
+    }
+
+    private struct Change {
+        var first: Date?
+        var last: Date?
+        var firstValue = 0
+        var lastValue = 0
+        var observations = 0
+        var largestGap: TimeInterval = 0
+        var conflict = false
+
+        mutating func record(_ value: Int, at date: Date) {
+            if let last {
+                if date == last {
+                    if lastValue != value { conflict = true }
+                    return
+                }
+                largestGap = max(largestGap, date.timeIntervalSince(last))
+            } else {
+                first = date
+                firstValue = value
+            }
+            last = date
+            lastValue = value
+            observations += 1
+        }
+
+        func observation(in interval: DateInterval) -> PerformanceObservation {
+            if conflict {
                 return PerformanceObservation(value: nil, comparisonStart: nil, comparisonEnd: nil, observations: 0, expectedDays: nil, isPartial: true, largestGap: 0, unavailableReason: "Conflicting observations at the same time")
             }
-            values[sample.date] = count
+            let value = observations >= 2 ? Decimal(lastValue) - Decimal(firstValue) : nil
+            return PerformanceObservation(value: value, comparisonStart: first, comparisonEnd: last, observations: observations, expectedDays: nil,
+                isPartial: first != interval.start || last != interval.end, largestGap: largestGap,
+                unavailableReason: value == nil ? "At least two observations of this metric are required" : nil)
         }
-        let times = values.keys.sorted()
-        let first = times.first, last = times.last
-        let value = times.count >= 2 ? Decimal(values[last!]!) - Decimal(values[first!]!) : nil
-        return PerformanceObservation(value: value, comparisonStart: first, comparisonEnd: last, observations: times.count, expectedDays: nil,
-            isPartial: first != interval.start || last != interval.end,
-            largestGap: zip(times, times.dropFirst()).map { $1.timeIntervalSince($0) }.max() ?? 0,
-            unavailableReason: value == nil ? "At least two observations of this metric are required" : nil)
     }
 
     /// Server daily model activity has a different source and UTC scope from

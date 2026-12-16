@@ -4,6 +4,7 @@ import XCTest
 private actor PillResponseTransport: HTTPTransport {
     var responses: [HTTPResult]
     init(_ responses: [HTTPResult]) { self.responses = responses }
+    var remaining: Int { responses.count }
     func send(_ request: URLRequest) async throws -> HTTPResult {
         guard !responses.isEmpty else { throw PulseError.incomplete("fixture") }
         return responses.removeFirst()
@@ -57,12 +58,15 @@ final class ModelCheckRecencyTests: XCTestCase {
         let partial = Data(#"{"total":2,"hits":[{"id":"a","title":"Fixture","likeCount":101}]}"#.utf8)
         let empty = Data(#"{"total":2,"hits":[]}"#.utf8)
         for responses in [[HTTPResult(data: Data(), status: 403)], [HTTPResult(data: partial, status: 200), HTTPResult(data: empty, status: 200)]] {
-            let api = MakerWorldAPI(transport: PillResponseTransport(responses), minimumInterval: 0)
+            let transport = PillResponseTransport(responses)
+            let api = MakerWorldAPI(transport: transport, minimumInterval: 0)
             do {
-                let models = try await api.models(userID: "fixture")
+                let models = try await api.models(userID: "42")
                 tracker.recordSuccessful(models, at: time.addingTimeInterval(1200))
                 XCTFail("Failure must preserve the last successful comparison")
             } catch { XCTAssertEqual(tracker.increases, original) }
+            let unused = await transport.remaining
+            XCTAssertEqual(unused, 0, "Exercise the HTTP failure or incomplete response, not input validation")
         }
         tracker.recordSuccessful([design(103)], at: time.addingTimeInterval(1800))
         XCTAssertEqual(tracker.increases["a"]?[.likes]?.delta, 2)

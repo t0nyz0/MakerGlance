@@ -1,5 +1,28 @@
 import Foundation
 
+public enum DailyBaselineIndex {
+    /// Use the same full-resolution samples as the activity and performance
+    /// windows. Sparse responses can establish each metric at a different time.
+    public static func build(profile: [Sample], models: [String: [Sample]], now: Date = Date(),
+                             calendar: Calendar = .autoupdatingCurrent) -> [String: [Metric: Sample]] {
+        let start = calendar.startOfDay(for: now)
+        let metrics = Metric.allCases
+        func earliest(_ samples: [Sample]) -> [Metric: Sample] {
+            var result: [Metric: Sample] = [:]
+            for sample in samples where sample.date >= start && sample.date <= now {
+                for metric in metrics where sample.counts[metric] != nil {
+                    if let previous = result[metric], previous.date <= sample.date { continue }
+                    result[metric] = sample
+                }
+            }
+            return result
+        }
+        var index = ["profile": earliest(profile)]
+        for (id, samples) in models { index["model:\(id)"] = earliest(samples) }
+        return index
+    }
+}
+
 public struct DayGrowth: Sendable, Equatable {
     public var value: Int?
     public var baselineDate: Date?

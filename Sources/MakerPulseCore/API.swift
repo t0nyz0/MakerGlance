@@ -32,7 +32,7 @@ public struct URLSessionTransport: HTTPTransport {
 public actor MakerWorldAPI: SessionBackend {
     private let transport: any HTTPTransport
     private let minimumInterval: TimeInterval
-    private var nextRequest = Date.distantPast
+    private var nextRequest = ContinuousClock.now
     private var sessionToken: String?
     private var sessionGeneration: UInt64 = 0
     private var directMessageGrants: [UUID: Task<DirectMessageCredential, Error>] = [:]
@@ -42,7 +42,7 @@ public actor MakerWorldAPI: SessionBackend {
     }
     public private(set) var schemaDiagnostics: [String: String] = [:]
     public init(transport: any HTTPTransport = URLSessionTransport(), minimumInterval: TimeInterval = 0.4) {
-        self.transport = transport; self.minimumInterval = minimumInterval
+        self.transport = transport; self.minimumInterval = minimumInterval.isFinite ? min(60, max(0, minimumInterval)) : 0.4
     }
     public func useSession(_ token: String?) {
         sessionGeneration &+= 1
@@ -77,17 +77,43 @@ public actor MakerWorldAPI: SessionBackend {
     }
 
     public func accountEvents() async throws -> [AccountEvent] {
+        let batch = try await inboxBatch(known: nil)
+        guard batch.failures.isEmpty else { throw PulseError.incomplete("account activity") }
+        return batch.events
+    }
+
+    public func inboxBatch(known: InboxCheckpoints?, forceFull: Bool = false, at date: Date = Date()) async throws -> InboxBatch {
         let session = try authorization()
-        // These six category values are verified in MakerWorld's own pages.
-        var events: [AccountEvent] = []
-        for (type, kind) in [(1, EventKind.comment), (2, .model), (3, .system), (4, .device), (5, .community), (6, .crowdfunding)] {
-            let rows: [AccountEvent] = try await Pagination.collect { offset, limit in
-                try await self.eventPage(type: type, kind: kind, offset: offset, limit: limit, session: session)
+        var batch = InboxBatch()
+        var firstError: (any Error)?
+        for (type, kind) in InboxBatch.sources {
+            do {
+                let head = forceFull ? nil : known?.heads[type]
+                batch.categories[type] = try await InboxCategory.scan(known: head, at: date) { offset, limit in
+                    try await self.eventPage(type: type, kind: kind, offset: offset, limit: limit, session: session)
+                }
+            } catch {
+                try Task.checkCancellation()
+                guard session.generation == sessionGeneration, !(error is CancellationError) else { throw CancellationError() }
+                if case PulseError.authentication = error { throw error }
+                firstError = firstError ?? error
+                batch.failures.append("Inbox · \(kind.title): \(error.localizedDescription)")
+                // Each category shares the same host. Once transport retries
+                // are exhausted, avoid repeating them across the whole inbox.
+                if error is URLError {
+                    if type != InboxBatch.sources.last?.0 { batch.failures.append("Remaining inbox checks deferred until the network recovers.") }
+                    break
+                }
+                if case PulseError.http(429) = error {
+                    if type != InboxBatch.sources.last?.0 { batch.failures.append("Remaining inbox checks deferred by the rate limit.") }
+                    break
+                }
             }
-            events += rows
         }
-        var seen = Set<String>()
-        return events.filter { seen.insert($0.id).inserted }
+        try Task.checkCancellation()
+        guard session.generation == sessionGeneration else { throw CancellationError() }
+        if batch.categories.isEmpty, let firstError { throw firstError }
+        return batch
     }
     private func eventPage(type: Int, kind: EventKind, offset: Int, limit: Int, session: AuthorizedSession) async throws -> Page<AccountEvent> {
         let data = try await authorizedRequest(path: "/v1/user-service/my/messages", query: ["type": "\(type)", "offset": "\(offset)", "limit": "\(limit)"], session: session)
@@ -161,7 +187,7 @@ public actor MakerWorldAPI: SessionBackend {
     }
     public func models(userID: String) async throws -> [Design] {
         try validateID(userID)
-        return try await Pagination.collect { offset, limit in
+        return try await Pagination.collect(confirmEndWithoutTotal: true) { offset, limit in
             try await self.modelPage(userID: userID, offset: offset, limit: limit)
         }
     }
@@ -219,23 +245,38 @@ public actor MakerWorldAPI: SessionBackend {
         for attempt in 0..<4 {
             try Task.checkCancellation()
             if let activeGeneration, activeGeneration != sessionGeneration { throw CancellationError() }
-            let slot = max(nextRequest, Date())
-            nextRequest = slot.addingTimeInterval(minimumInterval)
-            let pause = slot.timeIntervalSinceNow
-            if pause > 0 { try await Task.sleep(for: .seconds(pause)) }
-            if let activeGeneration, activeGeneration != sessionGeneration { throw CancellationError() }
+            // A different in-flight request may extend the cooldown while
+            // we sleep. Recheck on the actor before issuing this request.
+            while nextRequest > .now {
+                try await Task.sleep(until: nextRequest, clock: .continuous)
+                if let activeGeneration, activeGeneration != sessionGeneration { throw CancellationError() }
+            }
+            try Task.checkCancellation()
+            nextRequest = .now + .seconds(minimumInterval)
             let response: HTTPResult
             do { response = try await transport.send(req) }
             catch {
                 if let activeGeneration, activeGeneration != sessionGeneration { throw CancellationError() }
+                if let failure = error as? URLError {
+                    switch failure.code {
+                    case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff, .callIsActive, .cancelled:
+                        throw failure
+                    default: break
+                    }
+                }
                 guard body == nil, attempt < 3, !(error is CancellationError) else { throw error }
                 try await Task.sleep(for: .seconds(pow(2, Double(attempt)))); continue
             }
             if let activeGeneration, activeGeneration != sessionGeneration { throw CancellationError() }
             if response.status == 429 || (500...599).contains(response.status) {
-                guard attempt < 3, body == nil else { throw PulseError.http(response.status) }
-                let delay = Self.retryDelay(header: response.headers["retry-after"], attempt: attempt)
-                nextRequest = max(nextRequest, Date().addingTimeInterval(delay))
+                // Preserve Retry-After for the next endpoint even when
+                // this was the final attempt or a non-retriable POST.
+                let canRetry = attempt < 3 && body == nil
+                let header = response.headers["retry-after"]
+                if canRetry || response.status == 429 || header != nil {
+                    nextRequest = max(nextRequest, .now + .seconds(Self.retryDelay(header: header, attempt: attempt)))
+                }
+                guard canRetry else { throw PulseError.http(response.status) }
                 continue
             }
             if !website, (response.status == 401 || response.status == 403), body == nil, token == nil, !usedSavedSession, let sessionToken {
@@ -255,7 +296,7 @@ public actor MakerWorldAPI: SessionBackend {
 
     public static func retryDelay(header: String?, attempt: Int, now: Date = Date()) -> TimeInterval {
         if let header {
-            if let seconds = Double(header) { return min(300, max(0, seconds)) }
+            if let seconds = Double(header), seconds.isFinite { return min(300, max(0, seconds)) }
             let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.timeZone = TimeZone(secondsFromGMT: 0); formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
             if let date = formatter.date(from: header) { return min(300, max(0, date.timeIntervalSince(now))) }
         }
@@ -290,6 +331,11 @@ public enum APIParser {
         guard let count, count >= 0 else { return nil }
         return count
     }
+    private static func pageTotal(_ o: [String: Any]) throws -> Int? {
+        guard let total = o["total"], !(total is NSNull) else { return nil }
+        guard let count = integer(o, "total") else { throw PulseError.malformed("page total") }
+        return count
+    }
     private static func counts(_ o: [String: Any], model: Bool = false) -> Counts {
         let makerCounts = o["MWCount"] as? [String: Any] ?? [:]
         return Counts(likes: integer(o, "likeCount"),
@@ -310,7 +356,7 @@ public enum APIParser {
         return Page(items: try hits.map { item in
             guard let title = item["title"] as? String else { throw PulseError.malformed("model title") }
             return Design(id: try id(item, key: "id"), title: title, cover: item["coverUrl"] as? String, counts: counts(item, model: true), publishedAt: (item["publishTime"] as? String).flatMap(formatter.date(from:)))
-        }, total: integer(o, "total"))
+        }, total: try pageTotal(o))
     }
     public static func followers(_ data: Data) throws -> Page<Follower> {
         let o = try object(data)
@@ -319,7 +365,7 @@ public enum APIParser {
             let name = item["name"] as? String ?? "Maker"
             let handle = (item["handle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return Follower(id: try id(item, key: "uid"), name: name, handle: handle, avatar: item["avatar"] as? String)
-        }, total: integer(o, "total"))
+        }, total: try pageTotal(o))
     }
     public static func auth(_ data: Data) throws -> AuthResult {
         let o = try object(data)

@@ -20,6 +20,7 @@ public actor Storage {
     private var db: OpaquePointer { connection.db }
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    private var legacyBaselinePruneDay: Int?
     public init(url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         connection = try Connection(url: url)
@@ -116,18 +117,15 @@ public actor Storage {
             defer { sqlite3_finalize(statement) }
             try bind(try encoder.encode(retained), to: statement, index: 1)
             guard sqlite3_step(statement) == SQLITE_DONE else { throw error() }
-            for (entity, sample) in samples {
+            if !samples.isEmpty {
                 let s = try prepare("INSERT OR REPLACE INTO samples(entity,time,payload) VALUES(?,?,?)")
                 defer { sqlite3_finalize(s) }
-                sqlite3_bind_text(s, 1, entity, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-                sqlite3_bind_double(s, 2, sample.date.timeIntervalSince1970)
-                try bind(try encoder.encode(sample.counts), to: s, index: 3)
-                guard sqlite3_step(s) == SQLITE_DONE else { throw error() }
-                let calendar = Calendar.autoupdatingCurrent
-                if let day = calendar.dateInterval(of: .day, for: sample.date) {
-                    for metric in Metric.allCases where sample.counts[metric] != nil {
-                        try persistDailyBaseline(entity: entity, metric: metric, day: day, zone: calendar.timeZone.identifier, sample: sample)
-                    }
+                let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                for (entity, sample) in samples {
+                    guard sqlite3_bind_text(s, 1, entity, -1, transient) == SQLITE_OK,
+                          sqlite3_bind_double(s, 2, sample.date.timeIntervalSince1970) == SQLITE_OK else { throw error() }
+                    try bind(try encoder.encode(sample.counts), to: s, index: 3)
+                    guard sqlite3_step(s) == SQLITE_DONE, sqlite3_reset(s) == SQLITE_OK else { throw error() }
                 }
             }
             if let balance {
@@ -137,25 +135,21 @@ public actor Storage {
                 try bind(try encoder.encode(balance.balance), to: s, index: 2)
                 guard sqlite3_step(s) == SQLITE_DONE else { throw error() }
             }
-            // Keep one year at full sampling fidelity. At the default 15-minute
-            // interval a 41-model account uses roughly 1.5M small indexed rows/year.
+            // Keep one year at full sampling fidelity.
             let cutoff = Date().addingTimeInterval(-366 * 86400).timeIntervalSince1970
             try execute("DELETE FROM samples WHERE time < \(cutoff)")
             try execute("DELETE FROM balance_samples WHERE time < \(cutoff)")
-            try execute("DELETE FROM daily_baselines WHERE day_start < \(cutoff)")
+            // Older releases duplicated observations in this unindexed cache.
+            // Age out existing rows once per day without maintaining new copies.
+            let pruneDay = Int(cutoff / 86400)
+            if legacyBaselinePruneDay != pruneDay {
+                try execute("DELETE FROM daily_baselines WHERE day_start < \(cutoff)")
+            }
             try execute("COMMIT")
+            legacyBaselinePruneDay = pruneDay
         } catch { try? execute("ROLLBACK"); throw error }
     }
 
-    private func persistDailyBaseline(entity: String, metric: Metric, day: DateInterval, zone: String, sample: Sample) throws {
-        let s = try prepare("INSERT INTO daily_baselines(entity,metric,day_start,zone,sample_time,payload) VALUES(?,?,?,?,?,?) ON CONFLICT(entity,metric,day_start,zone) DO UPDATE SET sample_time=excluded.sample_time,payload=excluded.payload WHERE excluded.sample_time<daily_baselines.sample_time")
-        defer { sqlite3_finalize(s) }
-        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        sqlite3_bind_text(s, 1, entity, -1, transient); sqlite3_bind_text(s, 2, metric.rawValue, -1, transient)
-        sqlite3_bind_double(s, 3, day.start.timeIntervalSince1970); sqlite3_bind_text(s, 4, zone, -1, transient)
-        sqlite3_bind_double(s, 5, sample.date.timeIntervalSince1970); try bind(try encoder.encode(sample.counts), to: s, index: 6)
-        guard sqlite3_step(s) == SQLITE_DONE else { throw error() }
-    }
     public func dailyBaseline(entity: String, metric: Metric, now: Date = Date(), calendar: Calendar = .autoupdatingCurrent) throws -> Sample? {
         let day = calendar.dateInterval(of: .day, for: now)!
         // Query the first actual observation containing this metric. This also
@@ -167,9 +161,7 @@ public actor Storage {
         let result = sqlite3_step(s)
         if result == SQLITE_DONE { return nil }
         guard result == SQLITE_ROW else { throw error() }
-        let sample = Sample(date: Date(timeIntervalSince1970: sqlite3_column_double(s, 0)), counts: try decoder.decode(Counts.self, from: blob(s, column: 1)))
-        try persistDailyBaseline(entity: entity, metric: metric, day: day, zone: calendar.timeZone.identifier, sample: sample)
-        return sample
+        return Sample(date: Date(timeIntervalSince1970: sqlite3_column_double(s, 0)), counts: try decoder.decode(Counts.self, from: blob(s, column: 1)))
     }
 
     public func balanceHistory(limit: Int = 1000) throws -> [BalanceSample] {
@@ -213,10 +205,17 @@ public actor Storage {
     // One preceding snapshot permits observing a change at the range boundary;
     // range deltas still start with the first observation inside the window.
     public func activityHistory(entity: String, since: Date) throws -> [Sample] {
-        let s = try prepare("SELECT time,payload FROM samples WHERE entity=? AND (time>=? OR time=(SELECT MAX(time) FROM samples WHERE entity=? AND time<?)) ORDER BY time ASC")
+        // Use a single lower bound so SQLite can seek into (entity,time)
+        // instead of walking every historical sample for this model.
+        let s = try prepare("""
+            SELECT time,payload FROM samples
+            WHERE entity=?1 AND time >= COALESCE(
+                (SELECT MAX(time) FROM samples WHERE entity=?1 AND time<?2), ?2
+            )
+            ORDER BY time ASC
+            """)
         defer { sqlite3_finalize(s) }; let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         sqlite3_bind_text(s, 1, entity, -1, transient); sqlite3_bind_double(s, 2, since.timeIntervalSince1970)
-        sqlite3_bind_text(s, 3, entity, -1, transient); sqlite3_bind_double(s, 4, since.timeIntervalSince1970)
         var output: [Sample] = []
         while true {
             let result = sqlite3_step(s)

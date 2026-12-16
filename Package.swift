@@ -10,6 +10,7 @@ let package = Package(
         .target(name: "MakerPulseCore", dependencies: ["CSQLite"]),
         .executableTarget(name: "MakerPulse", dependencies: ["MakerPulseCore"]),
         .executableTarget(name: "MakerPulseProbe", dependencies: ["MakerPulseCore"]),
-        .testTarget(name: "MakerPulseCoreTests", dependencies: ["MakerPulseCore"])
+        .testTarget(name: "MakerPulseCoreTests", dependencies: ["MakerPulseCore"]),
+        .testTarget(name: "MakerPulseAppTests", dependencies: ["MakerPulse", "MakerPulseCore"])
     ]
 )

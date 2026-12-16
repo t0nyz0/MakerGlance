@@ -8,7 +8,9 @@ struct WatchedModelsSection: View {
     @EnvironmentObject var model: AppModel
     var body: some View { momentum }
     var momentum: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        let selection = model.dashboardModelSelection
+        let watched = selection.all
+        return VStack(alignment: .leading, spacing: 18) {
             HStack {
                 StudioSectionHeading(title: "Watched models", subtitle: "\(watched.count) watched · \(watched.filter { $0.lastActivityAt != nil }.count) with activity \(model.dashboardActivityWindow == .today ? "today" : "in this window")")
                 Spacer()
@@ -76,6 +78,4 @@ struct WatchedModelsSection: View {
             }
         }
     }
-    var selection: WatchedModelSelection { model.dashboardModelSelection }
-    var watched: [ObservedModelActivity] { selection.all }
 }

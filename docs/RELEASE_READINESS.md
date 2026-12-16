@@ -1,8 +1,31 @@
 # Release readiness
 
+## MakerGlance 3.9.12, build 40
+
+This update reduces work on large histories, recovers private monitoring after startup connectivity failures and corrects duplicate alerts and missing gains. [Release notes](RELEASE_NOTES_3.9.12.md) · [Local source validation](LOCAL_VALIDATION.json).
+
+All 362 Swift tests passed in debug and optimized builds. The debug suite also passed with Chicago, UTC and Auckland time zones. Tests include simulated network failures, temporary SQLite libraries, upgrade scenarios, ten offscreen card fixtures and large chart renders. Eight repository-tool tests passed.
+
+On an Apple Silicon Mac running macOS 27, the installed app relaunched and displayed 3.9.12 build 40. Native checks covered model filters, search, expanded chart history, dashboard periods, Cards and Compact, the inbox and navigation. After the final heading correction, Settings, search, model history and its five charts were verified again. The installed app, ZIP extraction, read-only APFS volume and ordinary Finder copy passed strict signing checks and matched the local build. The disk image was made from the staged folder with Disk Utility and converted to UDZO.
+
+### Local performance checks
+
+These measurements compare individual operations with 3.9.11 on the same Mac, using synthetic data. Timings are medians of five runs and will vary by machine and library.
+
+| Operation | 3.9.11 | 3.9.12 |
+| --- | ---: | ---: |
+| Load dashboard histories and daily baselines for 40 models over 90 days, before ranking | 813 ms | 122 ms |
+| Render a 4,000-point chart plot | 780 ms | 65 ms |
+| Calculate six yearly profile changes across 52,561 samples | 94 ms | 4 ms |
+| Poll an unchanged dated inbox with 5,000 entries between full scans | 105 requests | 6 requests |
+
+The dashboard defers full model charts until opened. The compared chart images matched pixel for pixel. The inbox fixture has one populated and five empty categories. Unordered or undated data uses a full scan. The next poll after an hour reconciles older entries.
+
+The standalone native audit runners could not register or open their isolated app windows in the build session. The hands-on checks above do not include the entire automated pointer matrix, VoiceOver, a fresh quarantined download or macOS 14. The app remains locally ad-hoc signed without Apple notarization.
+
 ## MakerGlance 3.9.11, build 39
 
-The two-tone model badge separates the selected period's change from gains since the latest comparable check. [Release notes](RELEASE_NOTES_3.9.11.md) · [Local source validation](LOCAL_VALIDATION.json).
+The two-tone model badge separates the selected period's change from gains since the latest comparable check. [Release notes](RELEASE_NOTES_3.9.11.md) · [3.9.11 source validation](https://github.com/t0nyz0/MakerGlance/blob/v3.9.11/docs/LOCAL_VALIDATION.json).
 
 Local validation covered 299 Swift tests, eight repository-tool tests, and ten offscreen native fixtures across Dashboard and Models. Fixtures covered light and dark appearance, Today, 24 hours, 7 days, unchanged checks, multiple gains, print emphasis, and narrow cards with enlarged type. The two-tone preview passed strict signature validation and was installed and relaunched on the test Mac. The prepared release build also updates the in-app help copy to distinguish Cards from Compact. Live account behavior and hands-on VoiceOver were not part of this test pass.
 

@@ -18,6 +18,7 @@ struct FollowersView: View {
         }
     }
     var body: some View {
+        let followers = self.followers
         GeometryReader { geometry in
         VStack(alignment: .leading, spacing: 22) {
             HStack(alignment: .top) {

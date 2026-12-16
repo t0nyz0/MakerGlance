@@ -96,12 +96,20 @@ private struct FirstSetupCredentialError: LocalizedError {
     private var liveInbox = false, liveRewards = false, livePointsLedger = false, liveWalletLedger = false, liveCreator = false, liveCreatorDaily = false, liveCreatorProfiles = false, liveCreatorProfilesDaily = false
     var api = MakerWorldAPI()
     let databaseURL: URL
-    var isolatedQA: Bool { CommandLine.arguments.contains("--qa-library") }
+    var isolatedQA: Bool { usingFixture || CommandLine.arguments.contains("--qa-library") }
     var isDemo: Bool { CommandLine.arguments.contains("--demo") }
     private var storage: Storage?
     private let libraryWrites = LibraryWriteQueue()
     private var accountSessionGeneration: UInt64 = 0
     private var connectionRefresh = ConnectionRefresh()
+    private var privateRefreshAttempt: UInt64?
+    private var retrySessionToken: String?
+    private var rewardDeadlineTask: Task<Void, Never>?
+    private var rewardDeadline: Date?
+    private var saving: Task<Void, Never>?
+    private var saveRequested = false
+    private var saveFailed = false
+    private var usingFixture = false
     var libraryAvailable: Bool { loaded && storage != nil }
     private var verificationWindow: NSWindow?
     private var pollingTask: Task<Void, Never>?
@@ -169,6 +177,18 @@ private struct FirstSetupCredentialError: LocalizedError {
         destination = .creator
     }
 
+    // Exercise the same refresh and write paths against an isolated database
+    // without starting the app, observing macOS or opening the user's Keychain.
+    init(isolatedStorage: Storage, url: URL, state: LibraryState, api: MakerWorldAPI) {
+        databaseURL = url
+        usingFixture = true
+        storage = isolatedStorage
+        self.state = state
+        self.api = api
+        loaded = true
+        restoringSession = false
+    }
+
     init() {
         if CommandLine.arguments.contains("--demo") {
             databaseURL = FileManager.default.temporaryDirectory.appendingPathComponent("MakerGlance-Demo-\(UUID().uuidString)").appendingPathComponent("analytics.sqlite")
@@ -181,11 +201,15 @@ private struct FirstSetupCredentialError: LocalizedError {
         Task { await start() }
         for name in [Notification.Name.NSCalendarDayChanged, NSNotification.Name.NSSystemTimeZoneDidChange] {
             calendarObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in await self?.loadDailyBaselines(); self?.rebuildModelActivity() }
+                Task { @MainActor in self?.loadDailyBaselines(); self?.rebuildModelActivity() }
             })
         }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in if let self, self.nextRefreshDate.map({ $0 <= Date() }) ?? true { self.performScheduledRefresh() } }
+            Task { @MainActor in
+                guard let self else { return }
+                self.scheduleRewardDeadline(force: true)
+                if self.nextRefreshDate.map({ $0 <= Date() }) ?? true { self.performScheduledRefresh() }
+            }
         }
     }
     func start() async {
@@ -289,17 +313,25 @@ private struct FirstSetupCredentialError: LocalizedError {
             }
             do {
                 if let token = try await Task.detached(priority: .userInitiated, operation: { try SessionKeychain.read() }).value {
-                    _ = try await SessionConnection.validateOwner(token: token, expectedUserID: state.preferences.userID, backend: api)
-                    await activateAccountSession(token)
-                    connection = "Keychain session available"
-                    authenticationStatus = "Your saved session is available. Private feeds refresh in the background."
+                    await verifySavedSession(token)
+                } else {
+                    connection = "Public API"
+                    authenticationStatus = "No saved session is available. Connect below to refresh private data."
                 }
-            } catch { connection = "Public API · Keychain unavailable"; privateIssues.append("Saved session unavailable: \(error.localizedDescription)") }
+            } catch {
+                connection = "Public API · Keychain unavailable"
+                authenticationStatus = "Saved session unavailable: \(error.localizedDescription)"
+                privateIssues.append(authenticationStatus)
+            }
             await restoreDirectMessages()
             restoringSession = false
-            if !accountSessionAvailable { if privateIssues.isEmpty { connection = "Public API" }; authenticationStatus = privateIssues.first ?? "No saved session is available. Connect below to refresh private data." }
+            if !accountSessionAvailable {
+                inboxStatus = authenticationStatus
+                rewardsStatus = authenticationStatus
+                creatorStatus = authenticationStatus
+            }
             await publicRefresh.value
-            if accountSessionAvailable, !syncing, !liveInbox {
+            if accountSessionAvailable, !syncing, privateRefreshAttempt != accountSessionGeneration {
                 await refreshPrivateAndNotify(forceLedgers: auditDirectory != nil)
             }
             if let flag = CommandLine.arguments.firstIndex(of: "--ui-audit"), CommandLine.arguments.indices.contains(flag + 1) {
@@ -323,16 +355,59 @@ private struct FirstSetupCredentialError: LocalizedError {
         }
     }
 
+    // Keep a successfully read credential in memory only while verification
+    // can recover. Network failure must not trigger another Keychain prompt.
+    func verifySavedSession(_ token: String) async {
+        retrySessionToken = nil
+        let owner = state.preferences.userID
+        guard !owner.isEmpty else { return }
+        let generation = accountSessionGeneration
+        do {
+            _ = try await SessionConnection.validateOwner(token: token, expectedUserID: owner, backend: api)
+            guard generation == accountSessionGeneration, state.preferences.userID == owner else { return }
+            await activateAccountSession(token)
+            connection = "Keychain session available"
+            authenticationStatus = "Your saved session is available. Private feeds refresh in the background."
+        } catch {
+            guard generation == accountSessionGeneration else { return }
+            let retryable: Bool
+            if case PulseError.http(let status) = error {
+                retryable = status == 408 || status == 429 || (500...599).contains(status)
+            } else {
+                retryable = (error as? URLError).map {
+                    [.timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
+                     .dnsLookupFailed, .notConnectedToInternet, .dataNotAllowed,
+                     .internationalRoamingOff, .callIsActive, .resourceUnavailable].contains($0.code)
+                } ?? false
+            }
+            if retryable { retrySessionToken = token }
+            connection = retryable ? "Public API · verification pending" : "Public API · reconnect in Settings"
+            authenticationStatus = retryable
+                ? "Could not reach MakerWorld to verify the saved session. The next refresh will retry."
+                : "Saved session could not be verified: \(error.localizedDescription)"
+            privateIssues = [authenticationStatus]
+            inboxStatus = authenticationStatus
+            rewardsStatus = authenticationStatus
+            creatorStatus = authenticationStatus
+        }
+    }
+
     func refresh(forceFollowers: Bool = true, forceLedgers: Bool = false) async {
-        ImageRefresh.shared.retry()
         if isDemo { status = "Offline demo · fictional observations"; return }
         guard !syncing, !privateSyncing, !printsLoading, !connectingDirectMessages,
               !state.preferences.userID.isEmpty, libraryAvailable else { return }
         syncing = true
+        ImageRefresh.shared.retry()
         issues = []
         defer {
             syncing = false
             launchPendingConnectionRefresh()
+        }
+        if !restoringSession, !accountOperationInProgress, !accountSessionAvailable, let token = retrySessionToken {
+            restoringSession = true
+            await verifySavedSession(token)
+            if accountSessionAvailable && !isolatedQA { await restoreDirectMessages() }
+            restoringSession = false
         }
         let userID = state.preferences.userID
         var freshEvents: [Activity] = []
@@ -376,12 +451,12 @@ private struct FirstSetupCredentialError: LocalizedError {
         let sessionGeneration = accountSessionGeneration
         let directGeneration = directMessageGeneration
         let privateEvents = await refreshPrivate(forceLedgers: forceLedgers, withinFullRefresh: true)
-        await loadHistory()
         if sessionGeneration == accountSessionGeneration {
             freshEvents += privateEvents.filter { directGeneration == directMessageGeneration || !$0.id.hasPrefix("direct:") }
         }
         await notify(freshEvents)
-        status = issues.isEmpty ? "Up to date · saved on this Mac" : successful > 0 ? "Partially updated · saved history preserved" : "Offline · showing saved history"
+        await loadHistory()
+        status = issues.isEmpty && privateIssues.isEmpty ? "Up to date · saved on this Mac" : successful > 0 ? "Partially updated · saved history preserved" : "Offline · showing saved history"
         schedulePolling()
         await writeConnectionDiagnostics()
     }
@@ -391,10 +466,7 @@ private struct FirstSetupCredentialError: LocalizedError {
         do { balanceHistory = try await storage.balanceChartHistory() }
         catch { issues.append(error.localizedDescription) }
         do {
-            var output: [String: [Sample]] = [:]
-            output["profile"] = try await storage.history(entity: "profile", limit: 2000)
-            for model in state.models { output["model:\(model.id)"] = try await storage.history(entity: "model:\(model.id)", limit: 2000) }
-            histories = output
+            histories["profile"] = try await storage.history(entity: "profile", limit: 2000)
             // Period comparisons need actual boundary observations rather than
             // the chart's 2,000-bucket display series. This is local data only.
             performanceSamples = try await storage.activityHistory(entity: "profile", since: Date().addingTimeInterval(-366 * 86400))
@@ -404,20 +476,26 @@ private struct FirstSetupCredentialError: LocalizedError {
             }
             modelActivitySamples = activity
             rebuildModelActivity()
-            await loadDailyBaselines()
+            loadDailyBaselines()
         } catch { issues.append(error.localizedDescription) }
     }
-    private func loadDailyBaselines() async {
-        guard let storage else { return }
-        do {
-            var output: [String: [Metric: Sample]] = [:]
-            for entity in ["profile"] + state.models.map({ "model:\($0.id)" }) {
-                var values: [Metric: Sample] = [:]
-                for metric in Metric.allCases { values[metric] = try await storage.dailyBaseline(entity: entity, metric: metric) }
-                output[entity] = values
-            }
-            dailyBaselines = output
-        } catch { issues.append(error.localizedDescription) }
+    private func loadDailyBaselines() {
+        dailyBaselines = DailyBaselineIndex.build(profile: performanceSamples, models: modelActivitySamples)
+    }
+
+    // Charts for an individual model are only needed by its detail sheet.
+    // Cache the most recently opened chart until a different sample is saved.
+    private var detailCache: (id: String, observation: Date?, samples: [Sample])?
+    func modelHistory(for id: String) async throws -> [Sample] {
+        let key = "model:\(id)"
+        if isDemo { return histories[key] ?? [] }
+        let observation = state.lastModelSync
+        if let detailCache, detailCache.id == id, detailCache.observation == observation { return detailCache.samples }
+        guard let storage else { throw PulseError.database("Model history is unavailable.") }
+        let samples = try await storage.history(entity: key, limit: 2000)
+        try Task.checkCancellation()
+        if state.lastModelSync == observation { detailCache = (id, observation, samples) }
+        return samples
     }
     func dayGrowth(for design: Design, metric: Metric) -> DayGrowth {
         DayGrowth.evaluate(metric: metric, baseline: dailyBaselines["model:\(design.id)"]?[metric], current: design.counts)
@@ -439,9 +517,10 @@ private struct FirstSetupCredentialError: LocalizedError {
     }
 
     @discardableResult func refreshPrivate(forceLedgers: Bool = false, withinFullRefresh: Bool = false) async -> [Activity] {
-        guard !privateSyncing, let storage, accountSessionAvailable else { return [] }
+        guard !privateSyncing, !restoringSession, !accountOperationInProgress, let storage, accountSessionAvailable else { return [] }
         let generation = accountSessionGeneration
         let userID = state.preferences.userID
+        privateRefreshAttempt = generation
         connectionRefresh.started(withinFullRefresh ? .full : .privateFeeds, generation: generation)
         privateSyncing = true
         defer {
@@ -452,14 +531,16 @@ private struct FirstSetupCredentialError: LocalizedError {
         var alerts: [Activity] = []
         inboxStatus = "Loading account activity…"
         do {
-            let events = try await api.accountEvents()
+            let batch = try await api.inboxBatch(known: state.account?.inboxCheckpoints, forceFull: forceLedgers)
             let fresh = try await updateLibrary(validate: { try requireAccountSession(generation) }) {
-                return AccountAnalytics.ingestEvents(events, into: &$0, at: Date())
+                return AccountAnalytics.ingestInbox(batch, into: &$0, at: Date())
             }
             try requireAccountSession(generation)
             alerts += fresh
-            liveInbox = true
-            inboxStatus = "Private inbox synced. Read status is local to MakerGlance."
+            liveInbox = batch.failures.isEmpty
+            privateIssues += batch.failures
+            inboxStatus = liveInbox ? "Private inbox synced. Read status is local to MakerGlance."
+                : "Some inbox categories could not refresh. Their saved history is preserved. " + batch.failures.joined(separator: " ")
         } catch {
             guard generation == accountSessionGeneration, !(error is CancellationError) else { return [] }
             inboxStatus = error.localizedDescription
@@ -481,7 +562,7 @@ private struct FirstSetupCredentialError: LocalizedError {
                 balance = try await api.walletBalance(into: balance)
                 walletObservedAt = Date()
                 try requireAccountSession(generation)
-                walletStatus = "Wallet remaining-to-transfer and pending-income fields verified."
+                walletStatus = "Wallet updated. Each balance shows its own verification time."
             } catch {
                 try requireAccountSession(generation)
                 walletStatus = "Wallet unavailable: \(error.localizedDescription)"
@@ -490,7 +571,7 @@ private struct FirstSetupCredentialError: LocalizedError {
             var transactions: [RewardTransaction]?
             let account = state.account
             let pointsChanged = [RewardMetric.regularPoints, .exclusivePoints].contains { balance[$0] != nil && balance[$0] != account?.balance?.balance[$0] }
-            let pendingRetry = (account?.rewardChanges?.contains { !$0.notificationIssued && $0.matchedIDs.isEmpty } ?? false) && (account?.lastTransactionSync.map { Date().timeIntervalSince($0) >= 300 } ?? true)
+            let pendingRetry = RewardLedger.shouldRetry(in: state, at: Date())
             let pointsDue = pendingRetry || account?.ledgerReasonVersion != RewardLedger.version || pointsChanged || account?.transactionsImported != true || (account?.lastTransactionSync.map { Date().timeIntervalSince($0) >= 3600 } ?? true) || (account?.transactions.contains { $0.localIdentity == true && $0.id.split(separator: ":").count == 3 } ?? false)
             if pointsDue || forceLedgers {
                 do {
@@ -539,7 +620,7 @@ private struct FirstSetupCredentialError: LocalizedError {
                 try requireAccountSession(generation)
                 balanceHistory = history
             }
-            rewardsStatus = warnings.isEmpty ? "Balances refreshed. Ledger reasons are matched to observed changes; pending point matches retry before the hourly check." : warnings.joined(separator: "\n")
+            rewardsStatus = warnings.isEmpty ? "Balances refreshed. Pending point changes can alert after 30 minutes while connected." : warnings.joined(separator: "\n")
             privateIssues += warnings
         } catch {
             guard generation == accountSessionGeneration, !(error is CancellationError) else { return [] }
@@ -574,7 +655,7 @@ private struct FirstSetupCredentialError: LocalizedError {
             }
             try requireAccountSession(generation)
             livePrintHistory = true
-            printsStatus = "Last checked " + (history.lastSync?.formatted(date: .abbreviated, time: .shortened) ?? "just now") + (batch.complete ? " · complete cloud crawl saved." : " · recent and unfinished jobs checked. Full history refreshes hourly.")
+            printsStatus = "Last checked " + (history.lastSync?.formatted(date: .abbreviated, time: .shortened) ?? "just now") + (batch.complete ? " · complete cloud crawl saved." : " · recent and unfinished jobs checked. Full history refreshes on the first poll after an hour.")
         } catch {
             guard generation == accountSessionGeneration, !(error is CancellationError) else { return }
             printsStatus = "Print history could not refresh: " + error.localizedDescription + " Saved jobs are preserved."
@@ -589,6 +670,7 @@ private struct FirstSetupCredentialError: LocalizedError {
         if !enabled {
             let ids = LocalControls.removeRemoteActivities(for: [kind], in: &state)
             removeSystemNotifications(for: ids)
+            if !ids.isEmpty { rebuildModelActivity() }
         }
         save()
     }
@@ -596,6 +678,7 @@ private struct FirstSetupCredentialError: LocalizedError {
         var account = state.account ?? AccountState()
         if enabled { account.preferences.balanceNotifications.insert(metric) } else { account.preferences.balanceNotifications.remove(metric) }
         state.account = account; save()
+        scheduleRewardDeadline()
     }
     func setDirectMessageNotifications(_ enabled: Bool) {
         var account = state.account ?? AccountState()
@@ -708,8 +791,38 @@ private struct FirstSetupCredentialError: LocalizedError {
         }
     }
 
-    func disconnectDirectMessages() async {
-        guard !isDemo, !isolatedQA, !removingDirectMessageCredential else { return }
+    // Register synchronously with the button press. A subsequent Quit must
+    // wait even when the asynchronous Keychain work has not started yet.
+    @Published private(set) var removingCredentials = false
+    private var credentialRemoval: Task<Bool, Never>?
+
+    func removeCredentials(directMessagesOnly: Bool) {
+        guard !isDemo, !isolatedQA, !accountOperationInProgress, !restoringSession else { return }
+        beginCredentialRemoval {
+            if directMessagesOnly { return await self.disconnectDirectMessages() }
+            return await self.disconnect()
+        }
+    }
+
+    func beginCredentialRemoval(_ operation: @escaping @MainActor () async -> Bool) {
+        guard credentialRemoval == nil else { return }
+        removingCredentials = true
+        credentialRemoval = Task {
+            defer {
+                credentialRemoval = nil
+                removingCredentials = false
+            }
+            return await operation()
+        }
+    }
+
+    func finishCredentialRemoval() async -> Bool {
+        guard let task = credentialRemoval else { return true }
+        return await task.value
+    }
+
+    private func disconnectDirectMessages() async -> Bool {
+        guard !isDemo, !isolatedQA, !removingDirectMessageCredential else { return false }
         removingDirectMessageCredential = true
         defer { removingDirectMessageCredential = false }
         invalidateDirectMessageSession()
@@ -719,9 +832,11 @@ private struct FirstSetupCredentialError: LocalizedError {
             try await Task.detached(priority: .userInitiated) { try DirectMessageKeychain.delete() }.value
             canRemoveSavedDirectMessageCredential = false
             directMessagesStatus = "Direct-message connection removed. Saved activity is preserved."
+            return true
         } catch {
             canRemoveSavedDirectMessageCredential = true
             directMessagesStatus = error.localizedDescription
+            return false
         }
     }
 
@@ -732,57 +847,121 @@ private struct FirstSetupCredentialError: LocalizedError {
         directMessageCredential = nil
         directMessagesConnected = false
     }
-    func delta(for model: Design, metric: Metric = .likes) -> Int? {
-        let samples = histories["model:\(model.id)"] ?? []
-        guard samples.count >= 2 else { return nil }
-        return Analytics.delta(metric, samples: samples, current: model.counts, since: Date().addingTimeInterval(-86400))
+    private func scheduleRewardDeadline(force: Bool = false, minimumDelay: TimeInterval = 0) {
+        let date = accountSessionAvailable && !isDemo && !isolatedQA
+            ? RewardLedger.nextNotificationDate(in: state, at: Date()) : nil
+        guard force || rewardDeadline != date else { return }
+        rewardDeadlineTask?.cancel()
+        rewardDeadlineTask = nil
+        rewardDeadline = date
+        guard let date else { return }
+        let generation = accountSessionGeneration
+        rewardDeadlineTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(max(minimumDelay, date.timeIntervalSinceNow))) }
+            catch { return }
+            guard let self, !Task.isCancelled, generation == self.accountSessionGeneration else { return }
+            self.rewardDeadline = nil
+            self.rewardDeadlineTask = nil
+            do {
+                let alerts = try await self.issueRewardNotifications(at: Date(), generation: generation)
+                try self.requireAccountSession(generation)
+                await self.notify(alerts)
+            } catch is CancellationError { return }
+            catch {
+                self.issues.append("Could not save pending rewards: \(error.localizedDescription)")
+                self.scheduleRewardDeadline(force: true, minimumDelay: 60)
+            }
+        }
     }
+
+    func issueRewardNotifications(at date: Date, generation: UInt64? = nil) async throws -> [Activity] {
+        let expected = generation ?? accountSessionGeneration
+        return try await updateLibrary(validate: { try requireAccountSession(expected) }) { next in
+            RewardLedger.issueDueNotifications(in: &next, at: date)
+        }
+    }
+
     private func rebuildModelActivity() {
         modelActivityTask?.cancel()
         let now = Date(), designs = state.models, samples = modelActivitySamples, events = state.activity
         modelActivityTask = Task { [weak self] in
-            let reports = await Task.detached(priority: .utility) {
-                Dictionary(uniqueKeysWithValues: ModelActivityWindow.allCases.map { window in
-                    (window, ModelActivity.ranked(designs: designs, samples: samples, events: events, window: window, now: now))
-                })
-            }.value
+            guard !Task.isCancelled else { return }
+            let job = Task.detached(priority: .utility) {
+                var output: [ModelActivityWindow: [ObservedModelActivity]] = [:]
+                for window in ModelActivityWindow.allCases {
+                    if Task.isCancelled { break }
+                    output[window] = ModelActivity.ranked(designs: designs, samples: samples, events: events, window: window, now: now)
+                }
+                return output
+            }
+            let reports = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
             guard !Task.isCancelled else { return }
             self?.modelActivityReports = reports
         }
     }
+
+    func waitForModelActivity() async { await modelActivityTask?.value }
+
+    // Collapse edits made during another write into one additional commit.
+    // Read the state inside the write turn so that a newer import always wins.
     func save() {
         guard let storage else { return }
-        Task {
-            do {
-                try await libraryWrites.perform {
-                    try await storage.commit(state)
+        saveRequested = true
+        guard saving == nil else { return }
+        saving = Task {
+            defer { saving = nil }
+            while saveRequested {
+                do {
+                    try await libraryWrites.perform {
+                        saveRequested = false
+                        try await storage.commit(state)
+                    }
+                    saveFailed = false
+                } catch {
+                    saveFailed = true
+                    issues.append("Could not save your changes: \(error.localizedDescription)")
+                    break
                 }
             }
-            catch { issues.append(error.localizedDescription) }
         }
     }
+
+    var hasPendingEdits: Bool { saving != nil || saveFailed }
+
+    func flushEdits() async -> Bool {
+        if saveFailed && saving == nil { save() }
+        while let task = saving { await task.value }
+        return !saveFailed
+    }
+
     func auditStoredWatches() async throws -> [String: WatchRule] {
         guard isolatedQA, let storage else { throw PulseError.incomplete("isolated watch persistence verification") }
+        _ = await flushEdits()
         return try await storage.load().watches
     }
     func auditStoredActivity() async throws -> [Activity] {
         guard isolatedQA, let storage else { throw PulseError.incomplete("isolated activity persistence verification") }
+        _ = await flushEdits()
         return try await storage.load().activity
     }
     func auditStoredDirectMessagePreference() async throws -> Bool? {
         guard isolatedQA, let storage else { throw PulseError.incomplete("isolated direct-message preference verification") }
+        _ = await flushEdits()
         return try await storage.load().account?.preferences.directMessageNotifications
     }
     func auditStoredTextSize() async throws -> Int {
         guard isolatedQA, let storage else { throw PulseError.incomplete("isolated text size verification") }
+        _ = await flushEdits()
         return try await storage.load().preferences.textSizePercent
     }
     func auditStoredDashboardSort() async throws -> Preferences {
         guard isolatedQA, let storage else { throw PulseError.incomplete("isolated dashboard sort verification") }
+        _ = await flushEdits()
         return try await storage.load().preferences
     }
     func auditStoredWatchedLayout() async throws -> WatchedModelLayout {
         guard isolatedQA, let storage else { throw PulseError.incomplete("isolated layout persistence verification") }
+        _ = await flushEdits()
         return try await storage.load().preferences.watchedLayout
     }
     func setPollingMinutes(_ minutes: Int) {
@@ -811,6 +990,11 @@ private struct FirstSetupCredentialError: LocalizedError {
             guard let self else { return }
             await self.refresh(forceFollowers: false)
             self.scheduledRefreshQueued = false
+            // A private import may have started between queuing this task and
+            // entering refresh. Never leave a configured profile without a timer.
+            if self.nextRefreshDate == nil, self.libraryAvailable, !self.state.preferences.userID.isEmpty {
+                self.schedulePolling(after: 30)
+            }
         }
     }
     func setAllWatches(enabled: Bool) {
@@ -831,6 +1015,7 @@ private struct FirstSetupCredentialError: LocalizedError {
     private func finishPendingLibraryWrite() async {
         // A write already handed to SQLite can finish. Disconnect waits for
         // it to drain and generation checks reject any later responses.
+        _ = await flushEdits()
         await Task { @MainActor in try? await libraryWrites.perform {} }.value
     }
 
@@ -858,8 +1043,10 @@ private struct FirstSetupCredentialError: LocalizedError {
                 next.preferences.handle = observation.preferences.handle
                 editedWhileSaving = true
             }
+            let activityChanged = state.activity != next.activity
             state = next
-            rebuildModelActivity()
+            if activityChanged && samples.isEmpty { rebuildModelActivity() }
+            scheduleRewardDeadline()
             if editedWhileSaving { save() }
             return result
         }
@@ -899,6 +1086,8 @@ private struct FirstSetupCredentialError: LocalizedError {
         guard id == nil || !ids.isEmpty else { return }
         state.dismissedActivityIDs = (state.dismissedActivityIDs ?? []).union(ids)
         state.activity.removeAll { ids.contains($0.id) }
+        rebuildModelActivity()
+        scheduleRewardDeadline()
         save()
         if id == nil {
             removeAllSystemNotifications()
@@ -907,7 +1096,7 @@ private struct FirstSetupCredentialError: LocalizedError {
         }
     }
     func markAllRead() {
-        if ActivityAlerts.markRead(in: &state) { save() }
+        if ActivityAlerts.markRead(in: &state) { save(); scheduleRewardDeadline() }
         removeAllSystemNotifications()
     }
     private func removeAllSystemNotifications() {
@@ -1011,11 +1200,15 @@ private struct FirstSetupCredentialError: LocalizedError {
     private func activateAccountSession(_ token: String, refresh: ConnectionRefresh.Scope? = nil) async {
         accountSessionGeneration &+= 1
         accountSessionAvailable = false
+        scheduleRewardDeadline()
         connectionRefresh.cancel()
         await api.useSession(token)
         if let refresh { connectionRefresh.request(refresh, generation: accountSessionGeneration) }
         accountSessionAvailable = true
+        retrySessionToken = nil
+        creatorStatus = "Choose a UTC period to load the private Creator Center report."
         privateIssues.removeAll()
+        scheduleRewardDeadline()
     }
 
     func connect(token raw: String) async throws {
@@ -1094,14 +1287,16 @@ private struct FirstSetupCredentialError: LocalizedError {
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
         }
     }
-    func disconnect() async {
-        guard !isDemo, !isolatedQA, !accountOperationInProgress, !restoringSession else { return }
+    private func disconnect() async -> Bool {
+        guard !isDemo, !isolatedQA, !accountOperationInProgress, !restoringSession else { return false }
         accountOperationInProgress = true
         defer { accountOperationInProgress = false }
         accountSessionGeneration &+= 1
         connectionRefresh.cancel()
         invalidateDirectMessageSession()
         accountSessionAvailable = false
+        retrySessionToken = nil
+        scheduleRewardDeadline()
         privateIssues.removeAll()
         liveInbox = false; liveRewards = false; livePointsLedger = false; liveWalletLedger = false
         livePrintHistory = false; liveCreator = false; liveCreatorDaily = false
@@ -1113,7 +1308,7 @@ private struct FirstSetupCredentialError: LocalizedError {
         walletStatus = "Connect in Settings to refresh the wallet."
         creatorStatus = "Connect in Settings to refresh Creator Center reports."
         await api.useSession(nil)
-        await disconnectDirectMessages()
+        let removedMessages = await disconnectDirectMessages()
         await finishPendingLibraryWrite()
         do {
             try await Task.detached(priority: .userInitiated) { try SessionKeychain.delete() }.value
@@ -1121,8 +1316,11 @@ private struct FirstSetupCredentialError: LocalizedError {
         } catch {
             authenticationStatus = "Could not remove the saved Bambu session from Keychain. Try removing it again."
             privateIssues.append(authenticationStatus)
+            await writeConnectionDiagnostics()
+            return false
         }
         await writeConnectionDiagnostics()
+        return removedMessages
     }
 
     // Explicit developer verification mode captures this app's own rendered

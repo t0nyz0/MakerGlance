@@ -17,7 +17,34 @@ enum JSONNode: Decodable, Sendable {
     subscript(_ key: String) -> JSONNode { if case .object(let object) = self { return object[key] ?? .null }; return .null }
     var string: String? { switch self { case .text(let text): text; case .number(let value): NSDecimalNumber(decimal: value).stringValue; default: nil } }
     var nonempty: String? { string.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 } }
-    var decimal: Decimal? { switch self { case .number(let value): value; case .text(let text): Decimal(string: text, locale: Locale(identifier: "en_US_POSIX")); default: nil } }
+    var decimal: Decimal? {
+        switch self {
+        case .number(let value): return value
+        case .text(let text):
+            // Decimal(string:) accepts numeric prefixes, including "1" in "1,234.56".
+            // The API sends ungrouped numbers using a period as the decimal separator.
+            let input = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard input.wholeMatch(of: /[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?/) != nil,
+                  let value = Decimal(string: input, locale: Locale(identifier: "en_US_POSIX")),
+                  value.isFinite else { return nil }
+            return value
+        default: return nil
+        }
+    }
+    func optionalAmount() throws -> Decimal? {
+        if case .null = self { return nil }
+        guard let decimal else { throw PulseError.malformed("decimal amount") }
+        return decimal
+    }
+    var pageTotal: Int? {
+        get throws {
+            if case .null = self { return nil }
+            guard let decimal, decimal >= 0, decimal <= Decimal(Int.max) else { throw PulseError.malformed("page total") }
+            let count = NSDecimalNumber(decimal: decimal).intValue
+            guard Decimal(count) == decimal else { throw PulseError.malformed("page total") }
+            return count
+        }
+    }
     var array: [JSONNode]? { if case .array(let values) = self { return values }; return nil }
     var object: [String: JSONNode]? { if case .object(let value) = self { return value }; return nil }
     var date: Date? {
@@ -54,7 +81,7 @@ public enum AccountParser {
         let root = try json(data)
         guard let hits = root["hits"].array else { throw PulseError.malformed("account activity") }
         return Page(items: try hits.map { event in
-            guard let id = event["id"].string else { throw PulseError.malformed("stable activity IDs") }
+            guard let id = event["id"].nonempty else { throw PulseError.malformed("stable activity IDs") }
             let rawType = event["type"].string ?? "unknown"
             if let supported = InboxEventParser.parse(event, id: id, type: rawType) { return supported }
             let mappings: [(String, EventKind, String)] = [
@@ -84,15 +111,15 @@ public enum AccountParser {
                 modelTitle: modelTitle, modelCover: design["cover"].string ?? design["coverUrl"].string ?? payload["cover"].string,
                 content: content.map(plainText), kind: kind, originalTimestamp: event["createTime"].date != nil)
             return AccountEvent(id: id, kind: kind, rawType: rawType, title: match?.2 ?? "MakerWorld update (\(rawType))", detail: String(detail.prefix(2000)), occurredAt: event["createTime"].date, modelID: modelID, metricCorrelationID: correlation, presentation: media)
-        }, total: root["total"].decimal.map { NSDecimalNumber(decimal: $0).intValue })
+        }, total: try root["total"].pageTotal)
     }
 
     public static func points(_ data: Data) throws -> RewardBalance {
         let root = try json(data)
-        let regular = root["totalRegularPoint"].decimal
-        let exclusive = root["totalExclusivePoint"].decimal
+        let regular = try root["totalRegularPoint"].optionalAmount()
+        let exclusive = try root["totalExclusivePoint"].optionalAmount()
         guard regular != nil || exclusive != nil else { throw PulseError.malformed("points balance") }
-        let total = root["totalPoint"].decimal ?? regular.flatMap { a in exclusive.map { a + $0 } }
+        let total = try root["totalPoint"].optionalAmount() ?? regular.flatMap { a in exclusive.map { a + $0 } }
         return RewardBalance(totalPoints: total, regularPoints: regular, exclusivePoints: exclusive)
     }
     public static func cashProgress(_ data: Data, into balance: RewardBalance) throws -> RewardBalance {
@@ -105,24 +132,31 @@ public enum AccountParser {
     // field layouts remain unavailable; they are never inferred from points.
     public static func wallet(_ data: Data, into balance: RewardBalance) throws -> RewardBalance {
         let root = try json(data)
+        var result = balance
+        result.cashAvailable = try root["remainingToTransfer"].optionalAmount()
+        result.cashPending = try root["pendingIncome"].optionalAmount()
         guard let currency = root["currency"].string, validCurrency(currency),
-            root["remainingToTransfer"].decimal != nil || root["pendingIncome"].decimal != nil else { throw PulseError.malformed("wallet balance") }
-        var result = balance; result.cashAvailable = root["remainingToTransfer"].decimal; result.cashPending = root["pendingIncome"].decimal
-        result.cashIncome = root["totalIncome"].decimal; result.cashTransferred = root["transferred"].decimal; result.cashWithdrawing = root["withdrawing"].decimal
+            result.cashAvailable != nil || result.cashPending != nil else { throw PulseError.malformed("wallet balance") }
+        result.cashIncome = try root["totalIncome"].optionalAmount()
+        result.cashTransferred = try root["transferred"].optionalAmount()
+        result.cashWithdrawing = try root["withdrawing"].optionalAmount()
         result.walletCurrency = currency.uppercased(); return result
     }
     public static func transactions(_ data: Data, accountID: String = "unscoped") throws -> Page<RewardTransaction> {
         let root = try json(data)
         guard let hits = root["hits"].array else { throw PulseError.malformed("points transactions") }
-        return Page(items: try hits.map { try transaction($0, accountID: accountID) }, total: root["total"].decimal.map { NSDecimalNumber(decimal: $0).intValue })
+        return Page(items: try hits.map { try transaction($0, accountID: accountID) }, total: try root["total"].pageTotal)
     }
     public static func reparse(_ row: RewardTransaction, accountID: String) -> RewardTransaction? {
         guard let content = row.identityContent, let node = try? json(Data(content.utf8)) else { return nil }
         return try? transaction(node, accountID: accountID)
     }
     private static func transaction(_ raw: JSONNode, accountID: String) throws -> RewardTransaction {
+        let regular = try raw["pointChangeRegular"].optionalAmount()
+        let exclusive = try raw["pointChangeExclusive"].optionalAmount()
+        let total = try raw["pointChange"].optionalAmount()
         guard raw.object != nil, let type = raw["type"].string,
-            raw["pointChangeRegular"].decimal != nil || raw["pointChangeExclusive"].decimal != nil || raw["pointChange"].decimal != nil else { throw PulseError.malformed("points transaction fields") }
+            regular != nil || exclusive != nil || total != nil else { throw PulseError.malformed("points transaction fields") }
         let boost = raw["extInfoBoostExchangePoint"]
         let instance = [raw["instanceRewardV2"], raw["instanceReward"], raw["instance"], raw["pointRating"]].first { $0.object != nil } ?? .null
         let design = [raw["designRewardV2"], raw["designReward"], raw["design"], raw["extInfoBoostDesign"]].first { $0.object != nil } ?? .null
@@ -135,7 +169,9 @@ public enum AccountParser {
         // Display text/images may be enriched later. They are not identity.
         var identity: [String: JSONNode] = [:]
         for key in ["type", "pointTime", "createTime", "isExclusiveBonus", "syncSource"] { identity[key] = raw[key] }
-        for key in ["pointChange", "pointChangeRegular", "pointChangeExclusive"] { identity[key] = raw[key].decimal.map(JSONNode.number) ?? raw[key] }
+        identity["pointChange"] = total.map(JSONNode.number) ?? .null
+        identity["pointChangeRegular"] = regular.map(JSONNode.number) ?? .null
+        identity["pointChangeExclusive"] = exclusive.map(JSONNode.number) ?? .null
         identity["earningTime"] = design["earningTime"].string.map(JSONNode.text) ?? instance["earningTime"]
         identity["deducted"] = design.object != nil ? design["deducted"] : instance["deducted"]
         identity["boostingRightId"] = raw["extInfoBoostDesign"]["boostingRightId"]
@@ -152,9 +188,9 @@ public enum AccountParser {
         let fingerprint = SHA256.hash(data: Data(signature.utf8)).map { String(format: "%02x", $0) }.joined()
         let serverID = raw["id"].string
         var row = RewardTransaction(id: serverID ?? "local:\(accountID):\(fingerprint)", type: type, date: raw["pointTime"].date,
-            regularChange: raw["pointChangeRegular"].decimal, exclusiveChange: raw["pointChangeExclusive"].decimal, reason: nil, localIdentity: serverID == nil)
+            regularChange: regular, exclusiveChange: exclusive, reason: nil, localIdentity: serverID == nil)
         row.identityContent = serverID == nil ? raw.canonical : nil; row.identitySignature = signature
-        row.totalChange = raw["pointChange"].decimal; row.createdAt = raw["createTime"].date
+        row.totalChange = total; row.createdAt = raw["createTime"].date
         row.earnedAt = design["earningTime"].incentiveDate ?? instance["earningTime"].incentiveDate
         row.modelID = modelID; row.printProfileID = profileID; row.syncSource = raw["syncSource"].string
         row.parserVersion = 2

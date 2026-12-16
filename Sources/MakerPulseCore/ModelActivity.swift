@@ -30,8 +30,12 @@ public struct ObservedModelActivity: Identifiable, Equatable, Sendable {
 public enum ModelActivity {
     public static let metrics: [Metric] = [.likes, .downloads, .boosts, .prints, .collections]
 
-    public static func badgeMetrics(for deltas: [Metric: Int], increasesOnly: Bool = false) -> [Metric] {
+    public static func badgeMetrics(for deltas: [Metric: Int], increasesOnly: Bool = false,
+                                    fresh: [Metric: LatestMetricIncrease] = [:]) -> [Metric] {
         let changed = metrics.filter { metric in
+            // The last two comparable checks can straddle midnight or
+            // show a recovery even when the period's net change is zero.
+            if (fresh[metric]?.delta ?? 0) > 0 { return true }
             guard let delta = deltas[metric] else { return false }
             return increasesOnly ? delta > 0 : delta != 0
         }

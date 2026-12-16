@@ -49,7 +49,7 @@ struct MenuSummary: View {
                             reward(.exclusivePoints, title: "Exclusive points"); reward(.regularPoints, title: "Regular points")
                             reward(.cashAvailable, title: "Ready to transfer"); reward(.cashEstimate, title: "Cash estimate")
                         }
-                        Text(model.restoringSession ? "Saved balances · waiting for Keychain access" : (model.state.account?.balance?.date).map { "Verified \($0.formatted(date: .omitted, time: .shortened)) · cash estimate and wallet funds are separate" } ?? "Connect in Settings for private balances").appFont(size: 12).foregroundStyle(Palette.secondaryText)
+                        Text(model.restoringSession ? "Saved balances · waiting for Keychain access" : balance == nil ? "Connect in Settings for private balances" : "Cash estimates and wallet funds are separate.").appFont(size: 12).foregroundStyle(Palette.secondaryText)
                     }
                     Divider()
                     HStack { Text("Recent activity").appFont(.headline); Spacer(); Button("Open inbox") { model.showMain(.activity) }.appFont(size: 12) }
@@ -109,6 +109,7 @@ struct MenuSummary: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title).appFont(size: 12).foregroundStyle(Palette.secondaryText)
             HStack(alignment: .firstTextBaseline, spacing: 4) { Text(balance?[metric].map(DisplayNumber.decimal) ?? "—").appFont(size: 18, weight: .semibold).monospacedDigit(); if metric.isCash, let currency = balance?.currency(for: metric) { Text(currency).appFont(size: 12).foregroundStyle(Palette.secondaryText) } }
+            BalanceVerificationLabel(account: model.state.account, metric: metric, compact: true)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8)
     }
 }

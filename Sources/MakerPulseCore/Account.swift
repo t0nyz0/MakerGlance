@@ -127,6 +127,8 @@ public struct AccountState: Codable, Sendable, Equatable {
     public var seenEventIDs: Set<String> = []
     public var eventsImported = false
     public var lastEventSync: Date?
+    public var inboxCheckpoints: InboxCheckpoints?
+    var pendingInboxBoosts: InboxBoosts?
     public var balance: BalanceSample?
     public var balanceRevision = 0
     public var balanceDates: [RewardMetric: Date] = [:]
@@ -140,6 +142,84 @@ public struct AccountState: Codable, Sendable, Equatable {
     public var ledgerReasonVersion: Int?
     public var directMessages: DirectMessageState?
     public init() {}
+}
+
+private extension AccountEvent {
+    var boostResult: (modelID: String, count: Int)? {
+        guard kind == .boost, let modelID, let key = metricCorrelationID,
+              let suffix = key.split(separator: ":").last, let count = Int(suffix), count > 0,
+              key == "model:\(modelID):boosts:\(count)" else { return nil }
+        return (modelID, count)
+    }
+}
+
+// A displayed inbox boost can precede the public count. Keep only outstanding
+// correlations, independently of the capped inbox and Activity lists.
+struct InboxBoosts: Codable, Equatable, Sendable {
+    private var pending: [String: [Int: String]] = [:]
+
+    init(in state: LibraryState) {
+        guard let account = state.account else { return }
+        if let saved = account.pendingInboxBoosts {
+            self = saved
+            return
+        }
+        // Older libraries remember even disabled events in seenEventIDs.
+        // Recover a claim only if the user actually had an Activity row.
+        let visible = Set(state.activity.map(\.id))
+        for event in account.events where event.kind == .boost {
+            let id = "remote:\(event.id)"
+            if visible.contains(id) || state.dismissedActivityIDs?.contains(id) == true {
+                record(event, highWater: state.highWater)
+            }
+        }
+    }
+
+    mutating func record(_ event: AccountEvent, highWater: [String: Int]) {
+        guard let (modelID, count) = event.boostResult,
+              let previous = highWater["model:\(modelID):boosts"], count > previous else { return }
+        pending[modelID, default: [:]][count] = "remote:\(event.id)"
+    }
+
+    mutating func limitToRecentEvents(_ events: [AccountEvent]) {
+        // Bound claims even if a model stops exposing its total indefinitely.
+        guard pending.values.reduce(0, { $0 + $1.count }) > 5000 else { return }
+        let recent = Set(events.map { "remote:\($0.id)" })
+        pending = pending.compactMapValues { counts in
+            let retained = counts.filter { recent.contains($0.value) }
+            return retained.isEmpty ? nil : retained
+        }
+    }
+
+    static func aggregateRanges(in state: LibraryState) -> [String: [ClosedRange<Int>]] {
+        var ranges: [String: [ClosedRange<Int>]] = [:]
+        func include(_ id: String, legacyDelta: Int? = nil) {
+            guard id.hasPrefix("model:"), id.contains(":boosts:") else { return }
+            let parts = id.split(separator: ":")
+            guard parts.count == 4, parts[2] == "boosts" else { return }
+            let span = parts[3].split(separator: "-")
+            let modelID = String(parts[1])
+            if span.count == 2, let low = Int(span[0]), let high = Int(span[1]), low > 0, low < high {
+                ranges[modelID, default: []].append(low...high)
+            } else if let delta = legacyDelta, let high = Int(parts[3]), delta > 1, delta <= high {
+                // Older rows used the final count in the ID and saved the size of the boost jump separately.
+                ranges[modelID, default: []].append((high - delta + 1)...high)
+            }
+        }
+        for activity in state.activity {
+            let delta = activity.presentation?.metric == .boosts ? activity.presentation?.delta : nil
+            include(activity.id, legacyDelta: delta)
+        }
+        for id in state.dismissedActivityIDs ?? [] { include(id) }
+        return ranges
+    }
+
+    mutating func consume(modelID: String, through count: Int) -> [Int: String] {
+        guard let known = pending[modelID] else { return [:] }
+        let remaining = known.filter { $0.key > count }
+        pending[modelID] = remaining.isEmpty ? nil : remaining
+        return known.filter { $0.key <= count }
+    }
 }
 
 public enum AccountAnalytics {
@@ -170,12 +250,21 @@ public enum AccountAnalytics {
         if let time = event.occurredAt { activity.date = time }
     }
 
-    public static func ingestEvents(_ events: [AccountEvent], into state: inout LibraryState, at date: Date) -> [Activity] {
+    public static func ingestEvents(_ events: [AccountEvent], into state: inout LibraryState, at date: Date,
+                                    quietIDs: Set<String> = []) -> [Activity] {
         var account = state.account ?? AccountState(); let baseline = !account.eventsImported
+        var boosts = InboxBoosts(in: state)
         let previous = Dictionary(account.events.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let observations = events.map { incoming -> AccountEvent in
             guard let old = previous[incoming.id] else { return incoming }
-            return InboxEventParser.enriching(incoming, from: old)
+            var result = InboxEventParser.enriching(incoming, from: old)
+            // A later response can omit the total or reflect a newer count.
+            // One event can claim only its original verified boost.
+            if old.kind == .boost, result.kind == .boost, old.metricCorrelationID != nil {
+                result.modelID = old.modelID
+                result.metricCorrelationID = old.metricCorrelationID
+            }
+            return result
         }
         let fresh = observations.filter { account.seenEventIDs.insert($0.id).inserted }
         let updates = Dictionary(observations.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -184,10 +273,14 @@ public enum AccountAnalytics {
             let key = state.activity[i].id
             guard key.hasPrefix("remote:"), let update = updates[String(key.dropFirst(7))] else { continue }
             enrichActivity(&state.activity[i], using: update)
+            if previous[update.id]?.metricCorrelationID == nil {
+                boosts.record(update, highWater: state.highWater)
+            }
         }
         account.events = Array((fresh + account.events).sorted { ($0.occurredAt ?? .distantPast) > ($1.occurredAt ?? .distantPast) }.prefix(5000))
         account.eventsImported = true; account.lastEventSync = date
         var alerts: [Activity] = []
+        var ranges: [String: [ClosedRange<Int>]]?
         for event in fresh {
             if let correlation = event.metricCorrelationID, (state.dismissedActivityIDs ?? []).contains(correlation) { continue }
             if let correlation = event.metricCorrelationID, let i = state.activity.firstIndex(where: { $0.id == correlation }) {
@@ -195,17 +288,27 @@ public enum AccountAnalytics {
                 state.activity[i].presentation = (state.activity[i].presentation ?? ActivityPresentation()).merging(event.presentation)
                 continue
             }
+            if let (id, count) = event.boostResult {
+                // An older scalar row keeps its exact-match enrichment above.
+                // Other counts within the batch must not replace that actor.
+                if ranges == nil { ranges = InboxBoosts.aggregateRanges(in: state) }
+                if ranges?[id]?.contains(where: { $0.contains(count) }) == true { continue }
+            }
             let watch = event.modelID.flatMap { state.watches[$0] }
             let enabled = account.preferences.eventNotifications.contains(event.kind) && (event.kind != .boost || (watch?.enabled ?? true) && (watch?.boosts ?? true))
             guard enabled else { continue }
             guard !(state.dismissedActivityIDs ?? []).contains("remote:\(event.id)") else { continue }
+            let quiet = baseline || quietIDs.contains(event.id)
             let activity = Activity(id: "remote:\(event.id)", date: event.occurredAt ?? date, title: event.title,
                 detail: event.detail + (event.occurredAt == nil ? " · original timestamp unavailable" : ""), symbol: event.kind.symbol,
-                isRead: baseline, modelID: event.modelID, presentation: event.presentation)
+                isRead: quiet, modelID: event.modelID, presentation: event.presentation)
             state.activity.append(activity)
-            if !baseline { alerts.append(activity) }
+            boosts.record(event, highWater: state.highWater)
+            if !quiet { alerts.append(activity) }
         }
         state.activity = Array(state.activity.sorted { $0.date > $1.date }.prefix(1000))
+        boosts.limitToRecentEvents(account.events)
+        account.pendingInboxBoosts = boosts
         state.account = account; return alerts
     }
 

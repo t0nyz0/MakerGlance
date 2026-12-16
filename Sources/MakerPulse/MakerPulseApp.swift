@@ -23,6 +23,30 @@ import MakerPulseCore
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { BrandIconAudit.capture(directory: directory) }
         }
     }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let model = notificationModel, model.hasPendingEdits || model.removingCredentials else { return .terminateNow }
+        Task { @MainActor in
+            guard await model.finishCredentialRemoval() else {
+                let alert = NSAlert()
+                alert.messageText = "MakerGlance couldn’t remove all saved credentials."
+                alert.informativeText = "The app will stay open. Check the connection status in Settings and try again."
+                alert.runModal()
+                sender.reply(toApplicationShouldTerminate: false)
+                return
+            }
+            var quit = await model.flushEdits()
+            if !quit {
+                let alert = NSAlert()
+                alert.messageText = "MakerGlance couldn't save your last changes."
+                alert.informativeText = "Keep the app open to retry, or quit and discard unsaved edits."
+                alert.addButton(withTitle: "Keep Open")
+                alert.addButton(withTitle: "Quit Without Saving")
+                quit = alert.runModal() == .alertSecondButtonReturn
+            }
+            sender.reply(toApplicationShouldTerminate: quit)
+        }
+        return .terminateLater
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { if !flag { reopenHandler?() }; return true }
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions { [.banner, .sound, .badge] }

@@ -65,26 +65,36 @@ struct RemoteImage: View {
     var symbol = "cube.transparent"
     var pixelWidth = 480
     var contentMode: ContentMode = .fill
-    @State private var loaded: NSImage?
+    private struct Source: Equatable {
+        let url: String?
+        let width: Int
+    }
+    private struct Request: Equatable {
+        let source: Source
+        let revision: Int
+    }
+    @State private var loaded: (source: Source, reloadID: Int, image: NSImage)?
     @ObservedObject private var imageRefresh = ImageRefresh.shared
     var body: some View {
-        Group {
-            if let loaded { Image(nsImage: loaded).resizable().aspectRatio(contentMode: contentMode) }
+        let source = Source(url: url, width: pixelWidth)
+        let reloadID = imageRefresh.reloadID
+        return Group {
+            if let loaded, loaded.source == source { Image(nsImage: loaded.image).resizable().aspectRatio(contentMode: contentMode) }
             else { ZStack { Palette.accent.opacity(0.07); Image(systemName: symbol).font(.system(size: 28, weight: .light)).foregroundStyle(Palette.accent.opacity(0.5)) } }
-        }.accessibilityHidden(true).task(id: (url ?? "") + "@\(pixelWidth):\(imageRefresh.revision)") {
-            loaded = nil
-            if let demo = DemoArtwork.image(url) { loaded = demo; return }
-            guard let thumbnailURL else { return }
-            for delay in [0, 2, 8, 30] {
-                do { if delay > 0 { try await Task.sleep(for: .seconds(delay)) } } catch { return }
-                guard !Task.isCancelled else { return }
-                let image = await ImageRenderer.load(thumbnailURL, fallback: ImageURLPolicy.original(url))
-                guard !Task.isCancelled else { return }
-                if let image { loaded = image; return }
-            }
+        }.accessibilityHidden(true).task(id: Request(source: source, revision: imageRefresh.revision)) {
+            guard !Task.isCancelled else { return }
+            // Polls only retry missing images. Keep good pixels visible during
+            // a manual reload, including when a signed URL has since expired.
+            if loaded?.source != source { loaded = nil }
+            if loaded?.reloadID == reloadID { return }
+            if let demo = DemoArtwork.image(url) { loaded = (source, reloadID, demo); return }
+            guard let thumbnail = ImageURLPolicy.thumbnail(url, pixelWidth: pixelWidth),
+                  let image = await ImageRenderer.load(thumbnail, fallback: ImageURLPolicy.original(url),
+                                                       pixelWidth: pixelWidth, reloadID: reloadID),
+                  !Task.isCancelled else { return }
+            loaded = (source, reloadID, image)
         }
     }
-    private var thumbnailURL: URL? { ImageURLPolicy.thumbnail(url, pixelWidth: pixelWidth) }
 }
 
 struct MetricCard: View {

@@ -6,9 +6,9 @@ struct MyPrintsView: View {
     @Environment(\.appTextScale) private var scale
     @State private var selected: PrintJob?
     var jobs: [PrintJob] { model.myPrints?.jobs ?? [] }
-    var shown: [PrintJob] { model.visiblePrintJobs }
     var printers: [String] { Array(Set(jobs.compactMap(\.deviceName))).sorted { $0.localizedStandardCompare($1) == .orderedAscending } }
     var body: some View {
+        let shown = model.visiblePrintJobs
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 ViewThatFits(in: .horizontal) {

@@ -3,7 +3,7 @@ import XCTest
 
 final class WatchAndPollingTests: XCTestCase {
     func testModelsFilterSurvivesEveryTransitionDuringStaleRefreshWithFortyWatchedModels() {
-        let models = (0..<40).map { Design(id: "fixture-\($0)", title: "Fixture \($0)", counts: Counts(likes: $0)) }
+        let models = (0..<40).map { (i: Int) in Design(id: "fixture-\(i)", title: "Fixture \(i)", counts: Counts(likes: i)) }
         for previous in ModelWatchFilter.allCases {
             for selected in ModelWatchFilter.allCases {
                 var observation = LibraryState()
